@@ -1,5 +1,7 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 import { SUPABASE_URL, SUPABASE_ANON_KEY, PAYMENT_LINK } from './config.js';
+import * as CFG from './config.js';
+import { initExtras, renderExtra, extraCleanup, decorateHome, EXTRA_VIEWS, askAI, tryCalc } from './extras.js';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const configured = !SUPABASE_URL.includes('YOUR-PROJECT');
@@ -117,7 +119,7 @@ function fmtDateDivider(ts){
 // Shared renderer for live chat + study room chat (both carry a `profiles`
 // join). Adds day dividers and a "Sending…" state for optimistic messages
 // that haven't been confirmed by the server yet.
-function chatBubblesHTML(messages, myId, { idKey }){
+function chatBubblesHTML(messages, myId, { idKey, canDelete = false }){
   let html = '', lastDate = null;
   messages.forEach(m=>{
     const day = new Date(m.created_at).toDateString();
@@ -129,15 +131,64 @@ function chatBubblesHTML(messages, myId, { idKey }){
     const name = m.profiles?.name || m.profiles?.username || 'Someone';
     html += `<div class="bubble-row ${self?'self':''} ${m.pending?'pending':''}">
       <div class="avatar sm" ${self?'':`data-viewprofile="${m[idKey]}" style="cursor:pointer;background:none;"`} style="${self?'background:var(--amber);color:#241C05;':'cursor:pointer;'}">${avatarInner(m.profiles)}</div>
-      <div>${!self?`<p class="bubble-name" data-viewprofile="${m[idKey]}" style="cursor:pointer;">${esc(name)}${roleBadge(m.profiles)}</p>`:''}<div class="bubble">${linkifyMessage(m.content)}<span class="bubble-time">${m.pending?'Sending…':fmtTime(m.created_at)}</span></div></div>
+      <div>${!self?`<p class="bubble-name" data-viewprofile="${m[idKey]}" style="cursor:pointer;">${esc(name)}${roleBadge(m.profiles)}</p>`:''}<div class="bubble">${linkifyMessage(m.content)}<span class="bubble-time">${m.pending?'Sending…':fmtTime(m.created_at)}</span>${canDelete && !m.pending && !String(m.id).startsWith('temp-') ? `<button class="msg-del" data-delmsg="${esc(String(m.id))}" title="Message delete karo">🗑</button>` : ''}</div></div>
     </div>`;
   });
   return html;
 }
+// ---- Moderation: host / teacher / admin kisi bhi chat message ko delete kar sakte hain ----
+async function deleteChatMessage(table, msg){
+  const { data, error } = await supabase.from(table).delete().eq('id', msg.id).select('id');
+  if (error) throw error;
+  if (!data || !data.length) throw new Error('DELETE_BLOCKED');   // RLS ne rok diya (delete policy nahi hai)
+  // Message ke saath uski uploaded photo/video bhi hata do (storage ka space bachta hai). Sirf chat ki files, kuch aur nahi.
+  const re = /storage\/v1\/object\/public\/attachments\/([^\s?]+)/g, paths = []; let m;
+  while ((m = re.exec(msg.content || ''))){
+    const path = decodeURIComponent(m[1]);
+    if (path.startsWith('chat-media/') || path.startsWith('room-files/')) paths.push(path);
+  }
+  if (paths.length){ try{ await supabase.storage.from('attachments').remove(paths); }catch(e){} }
+}
+function bindDeleteButtons(wrap, list, table, redraw){
+  wrap.querySelectorAll('[data-delmsg]').forEach(b => b.addEventListener('click', async () => {
+    const msg = list.find(m => String(m.id) === b.dataset.delmsg); if (!msg) return;
+    if (!confirm('Ye message sabke liye delete ho jayega. Delete karein?')) return;
+    try{
+      await deleteChatMessage(table, msg);
+      const i = list.findIndex(m => m.id === msg.id); if (i > -1) list.splice(i, 1);
+      const top = wrap.scrollTop; redraw(); wrap.scrollTop = top;
+    }catch(err){
+      toast(err.message === 'DELETE_BLOCKED' ? 'Delete allow nahi hai — Supabase mein delete policy jodni hogi (moderator_delete_policies.sql chalao)' : (err.message || 'Delete nahi hua'));
+    }
+  }));
+}
+function removeMessageLive(list, id, wrapId, redraw){
+  const i = list.findIndex(m => m.id === id); if (i < 0) return;
+  list.splice(i, 1);
+  const wrap = document.getElementById(wrapId); const top = wrap ? wrap.scrollTop : 0;
+  redraw(); if (wrap) wrap.scrollTop = top;
+}
+// Sirf apne storage ("attachments" bucket) ki image/video/audio chat mein seedha dikhti hai;
+// kisi aur site ka link sirf link hi rehta hai (taaki koi bahar ka content ya tracking pixel load na ho).
+const MEDIA_EXT = { img: ['jpg','jpeg','png','webp','gif'], vid: ['mp4','webm','mov','m4v'], aud: ['mp3','m4a','wav','ogg','aac'] };
 function linkifyMessage(content){
   const escaped = esc(content);
-  return escaped.replace(/(https?:\/\/[^\s]+)/g, url => `<a href="${url}" target="_blank" rel="noopener noreferrer" class="rd-file-link">🔗 Open attachment</a>`);
+  const ownPrefix = SUPABASE_URL + '/storage/v1/object/public/attachments/';
+  return escaped.replace(/(https?:\/\/[^\s]+)/g, url => {
+    const ext = url.split('?')[0].split('.').pop().toLowerCase();
+    if (url.startsWith(ownPrefix)){
+      if (MEDIA_EXT.img.includes(ext)) return `<a href="${url}" target="_blank" rel="noopener noreferrer"><img class="chat-media" src="${url}" loading="lazy" alt="attachment"></a>`;
+      if (MEDIA_EXT.vid.includes(ext)) return `<video class="chat-media" src="${url}" controls preload="metadata" playsinline></video><a href="${url}" target="_blank" rel="noopener noreferrer" class="rd-file-link">⬇ Open video</a>`;
+      if (MEDIA_EXT.aud.includes(ext)) return `<audio class="chat-audio" src="${url}" controls preload="none"></audio>`;
+    }
+    return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="rd-file-link">🔗 Open attachment</a>`;
+  });
 }
+(function injectChatMediaStyles(){
+  const st = document.createElement('style');
+  st.textContent = '.chat-media{display:block;max-width:100%;max-height:320px;border-radius:10px;margin-top:6px;background:#000;object-fit:contain;} img.chat-media{cursor:zoom-in;} .chat-audio{display:block;width:100%;max-width:260px;margin-top:6px;} .msg-del{margin-left:8px;background:none;border:0;cursor:pointer;opacity:.5;font-size:12px;padding:0;} .msg-del:hover{opacity:1;}';
+  document.head.appendChild(st);
+})();
 async function sha256(str){
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
   return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('');
@@ -433,118 +484,626 @@ async function toggleRoomLock(roomId, locked){
   assertSupabase(await supabase.from('study_rooms').update({ locked }).eq('id', roomId), 'Could not update the room lock');
 }
 
-/* ---- Shared room video call (Jitsi) ----
-   The call is deliberately namespaced by room TYPE + room id.  This prevents
-   a Study Room and a Discussion Room from ever landing in the same meeting.
-   It also cleans up an old Jitsi instance before a route/tab changes. */
-const JITSI_DOMAIN = 'meet.jit.si';
-let jitsiScriptPromise = null;
+/* ---- Voice room: audio-only, peer-to-peer (WebRTC) + hand raise ----
+   Study room aur Discussion room dono isi ka use karte hain (startCall / endCall / renderCallStrip).
+   - Koi paid server nahi: awaaz seedha bacchon ke browsers ke beech jaati hai (WebRTC mesh).
+   - Signaling + "kaun room mein hai / kiska hand raise hai" Supabase Realtime channel se (koi table nahi chahiye).
+   - Host / Teacher / Admin seedhe bolte hain. Baaki sab listener hote hain, hand raise karte hain,
+     host "Allow" dabata hai to wo speaker ban jaata hai. Max 6 speakers ek saath.
+   - Agar room mein koi host/teacher maujood nahi hai to hand raise karte hi seat khali hone par bolne milta hai. */
+const VOICE_MAX_SPEAKERS = 6;
+const VOICE_STUN = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+let voice = null;        // chalta hua voice session (null = voice mein nahi ho)
+let voicePanel = null;   // { el, room, roomType } — jo panel abhi screen par hai
+let voiceStylesDone = false;
 
-function loadJitsiScript(){
-  if (window.JitsiMeetExternalAPI) return Promise.resolve();
-  if (jitsiScriptPromise) return jitsiScriptPromise;
-  jitsiScriptPromise = new Promise((resolve, reject) => {
-    const existing = document.getElementById('jitsi-external-api');
-    if (existing){
-      existing.addEventListener('load', resolve, {once:true});
-      existing.addEventListener('error', ()=>reject(new Error('Video call service could not be loaded. Check your internet connection.')), {once:true});
-      return;
-    }
-    const s = document.createElement('script');
-    s.id = 'jitsi-external-api';
-    s.src = `https://${JITSI_DOMAIN}/external_api.js`;
-    s.async = true;
-    s.onload = resolve;
-    s.onerror = ()=>reject(new Error('Video call service could not be loaded. Check your internet connection.'));
-    document.head.appendChild(s);
-  });
-  return jitsiScriptPromise;
+function voiceIce(){
+  // Optional: config.js mein  export const TURN_SERVERS = [{ urls:'turn:...', username:'..', credential:'..' }];
+  const extra = Array.isArray(CFG.TURN_SERVERS) ? CFG.TURN_SERVERS : [];
+  return { iceServers: [...VOICE_STUN, ...extra] };
+}
+function voiceRoomOf(){ return voice?.room || voicePanel?.room || null; }
+function voiceIsHostUid(uid){
+  const r = voiceRoomOf(); if (!uid || !r) return false;
+  if (uid === r.created_by || uid === r.host_id || uid === r.teacher_id) return true;
+  if (voice && uid === voice.myId) return state.profile?.role === 'admin';
+  return !!voice?.peers.get(uid)?.admin;
+}
+function voiceRoleLabel(uid){
+  const r = voiceRoomOf();
+  if (r && uid === r.teacher_id) return 'Teacher';
+  return 'Host';
+}
+function voiceMyPresence(){
+  const p = state.profile || {};
+  return { uid: voice.myId, name: p.name || p.username || 'Student', avatar_url: p.avatar_url || null,
+    speaker: voice.speaker, hand: voice.hand, muted: voice.muted, admin: p.role === 'admin', spot: voice.spot || null };
+}
+async function voiceTrack(){
+  if (!voice) return;
+  try{ await voice.channel.track(voiceMyPresence()); }catch(e){ console.warn('[voice] presence update failed', e); }
+}
+function voiceSpeakerCount(v){ return [...v.peers.values()].filter(p => p.speaker).length; }
+function voiceAudioBin(){
+  let b = document.getElementById('voiceAudioBin');
+  if (!b){ b = document.createElement('div'); b.id = 'voiceAudioBin'; b.style.cssText = 'position:fixed;left:-9999px;width:1px;height:1px;overflow:hidden;'; document.body.appendChild(b); }
+  return b;
+}
+function voiceDbHand(v, raised){
+  // Discussion room mein teacher ki purani "hand queue" bhi sync rahe
+  if (v.roomType !== 'discussion') return;
+  try{ toggleRaiseHand(v.roomId, raised).catch(()=>{}); }catch(e){}
 }
 
-async function startCall(roomId, room, roomType='study'){
-  const container = document.getElementById('jitsiContainer');
-  if (!container) { toast('Video area is not available. Re-open the Call tab.'); return; }
+/* ---------- presence / signaling ---------- */
+function voiceOnSync(v){
+  if (voice !== v) return;
+  const st = v.channel.presenceState();
+  const next = new Map();
+  for (const [key, metas] of Object.entries(st)){
+    const m = metas[metas.length - 1]; if (!m) continue;
+    next.set(m.uid || key, m);
+  }
+  if (voiceIsHostUid(v.myId)){
+    next.forEach((m, uid) => {
+      if (uid !== v.myId && m.hand && !m.speaker && !v.peers.get(uid)?.hand) toast('✋ ' + (m.name || 'Koi') + ' ne hand raise kiya');
+    });
+  }
+  v.peers = next;
+  voiceSyncConnections(v);
+  voiceNotify();
+}
+function voiceSend(v, to, kind, data){
+  try{ v.channel.send({ type: 'broadcast', event: 'sig', payload: { from: v.myId, to, kind, data } }); }catch(e){}
+}
+function voiceCtl(v, to, type, extra = {}){
+  try{ v.channel.send({ type: 'broadcast', event: 'ctl', payload: { from: v.myId, to, type, ...extra } }); }catch(e){}
+}
 
-  // If another room/type is active, dispose it first.
-  if (state.call.jitsi && (state.call.roomId !== roomId || state.call.roomType !== roomType)){
+/* ---------- peer connections (mesh) ---------- */
+function voiceWantPeer(v, uid){
+  if (uid === v.myId) return false;
+  const p = v.peers.get(uid); if (!p) return false;
+  return v.speaker || !!p.speaker;   // listener-listener ke beech connection nahi banta
+}
+function voiceSyncConnections(v){
+  let later = false;
+  for (const [uid, e] of [...v.pcs]){
+    if (voiceWantPeer(v, uid)) continue;
+    if (Date.now() - e.born < 5000){ later = true; continue; }  // presence abhi sync ho rahi ho sakti hai
+    voiceClosePc(v, uid);
+  }
+  if (later) setTimeout(() => { if (voice === v) voiceSyncConnections(v); }, 5200);
+  v.peers.forEach((p, uid) => {
+    if (!voiceWantPeer(v, uid) || v.pcs.has(uid)) return;
+    if (v.myId < uid) voiceCall(v, uid);   // chhota id offer banata hai, doosra answer deta hai
+  });
+}
+function voiceMakePc(v, uid){
+  const pc = new RTCPeerConnection(voiceIce());
+  const entry = { pc, tr: null, pending: [], audio: null, born: Date.now() };
+  v.pcs.set(uid, entry);
+  pc.onicecandidate = e => { if (e.candidate) voiceSend(v, uid, 'cand', e.candidate.toJSON ? e.candidate.toJSON() : e.candidate); };
+  pc.ontrack = e => {
+    const stream = e.streams[0] || new MediaStream([e.track]);
+    if (!entry.audio){
+      entry.audio = document.createElement('audio');
+      entry.audio.autoplay = true; entry.audio.playsInline = true;
+      voiceAudioBin().appendChild(entry.audio);
+    }
+    entry.audio.srcObject = stream;
+    entry.audio.play?.().catch(()=>{});
+    voiceWatchLevel(v, uid, stream);
+  };
+  pc.onconnectionstatechange = () => {
+    if (voice !== v || v.pcs.get(uid) !== entry) return;
+    if (pc.connectionState === 'failed'){
+      voiceClosePc(v, uid);
+      setTimeout(() => { if (voice === v) voiceSyncConnections(v); }, 1500);
+    }
+  };
+  return entry;
+}
+async function voiceCall(v, uid){
+  const entry = voiceMakePc(v, uid);
+  try{
+    entry.tr = entry.pc.addTransceiver('audio', { direction: 'sendrecv' });
+    if (v.localTrack) await entry.tr.sender.replaceTrack(v.localTrack);
+    const offer = await entry.pc.createOffer();
+    await entry.pc.setLocalDescription(offer);
+    voiceSend(v, uid, 'offer', { type: offer.type, sdp: offer.sdp });
+  }catch(err){ console.warn('[voice] offer failed', err); voiceClosePc(v, uid); }
+}
+async function voiceFlush(v, uid){
+  const e = v.pcs.get(uid); if (!e) return;
+  const list = [...e.pending, ...(v.early[uid] || [])];
+  e.pending = []; delete v.early[uid];
+  for (const c of list){ try{ await e.pc.addIceCandidate(c); }catch(_){} }
+}
+async function voiceOnSig(v, m){
+  if (voice !== v || !m || m.to !== v.myId) return;
+  const from = m.from;
+  try{
+    if (m.kind === 'offer'){
+      voiceClosePc(v, from);
+      const entry = voiceMakePc(v, from);
+      await entry.pc.setRemoteDescription(m.data);
+      entry.tr = entry.pc.getTransceivers()[0];
+      entry.tr.direction = 'sendrecv';
+      if (v.localTrack) await entry.tr.sender.replaceTrack(v.localTrack);
+      const answer = await entry.pc.createAnswer();
+      await entry.pc.setLocalDescription(answer);
+      voiceSend(v, from, 'answer', { type: answer.type, sdp: answer.sdp });
+      await voiceFlush(v, from);
+    } else if (m.kind === 'answer'){
+      const e = v.pcs.get(from); if (!e) return;
+      await e.pc.setRemoteDescription(m.data);
+      await voiceFlush(v, from);
+    } else if (m.kind === 'cand'){
+      const e = v.pcs.get(from);
+      if (e && e.pc.remoteDescription) await e.pc.addIceCandidate(m.data).catch(()=>{});
+      else if (e) e.pending.push(m.data);
+      else (v.early[from] = v.early[from] || []).push(m.data);
+    }
+  }catch(err){ console.warn('[voice] signal failed', err); }
+}
+function voiceClosePc(v, uid){
+  const e = v.pcs.get(uid); if (!e) return;
+  v.pcs.delete(uid);
+  try{ e.pc.ontrack = e.pc.onicecandidate = e.pc.onconnectionstatechange = null; e.pc.close(); }catch(_){}
+  if (e.audio){ try{ e.audio.srcObject = null; e.audio.remove(); }catch(_){} }
+  v.levels.delete(uid);
+}
+
+/* ---------- "kaun bol raha hai" ring ---------- */
+function voiceWatchLevel(v, uid, stream){
+  try{
+    if (!v.actx) v.actx = new (window.AudioContext || window.webkitAudioContext)();
+    v.actx.resume?.();
+    const src = v.actx.createMediaStreamSource(stream);
+    const an = v.actx.createAnalyser(); an.fftSize = 512;
+    src.connect(an);
+    v.levels.set(uid, { an, buf: new Uint8Array(an.fftSize) });
+  }catch(e){}
+}
+function voiceLevelTick(v){
+  const tm = document.getElementById('vcSpotTimer');
+  if (tm){
+    const end = +tm.dataset.end || 0;
+    if (!end) tm.textContent = '';
+    else { const left = Math.max(0, Math.round((end - Date.now()) / 1000)); tm.textContent = left ? '⏱ ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') : '⏰ Time up'; }
+  }
+  v.levels.forEach((l, uid) => {
+    l.an.getByteTimeDomainData(l.buf);
+    let max = 0; for (const x of l.buf){ const d = Math.abs(x - 128); if (d > max) max = d; }
+    const on = max > 6 && !(uid === v.myId && v.muted);
+    const el = document.querySelector('[data-vuid="' + uid + '"]');
+    if (el) el.classList.toggle('vc-speaking', on);
+  });
+}
+
+/* ---------- speaker / hand raise ---------- */
+async function voiceBecomeSpeaker(v, opts = {}){
+  if (voice !== v || v.speaker) return true;
+  if (!navigator.mediaDevices?.getUserMedia){ toast('Is browser mein mic support nahi hai'); return false; }
+  let stream;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+  }catch(err){
+    toast('Mic ki permission nahi mili — browser settings mein mic allow karo');
+    v.hand = false; voiceDbHand(v, false); voiceTrack(); voiceNotify();
+    return false;
+  }
+  if (voice !== v){ stream.getTracks().forEach(t => t.stop()); return false; }
+  v.localStream = stream; v.localTrack = stream.getAudioTracks()[0];
+  v.speaker = true; v.hand = false; v.muted = !!opts.startMuted;
+  v.localTrack.enabled = !v.muted;
+  for (const e of v.pcs.values()){ try{ await e.tr?.sender.replaceTrack(v.localTrack); }catch(_){} }
+  voiceWatchLevel(v, v.myId, stream);
+  voiceDbHand(v, false);
+  await voiceTrack();
+  voiceSyncConnections(v);
+  voiceNotify();
+  toast(v.muted ? '🎤 Aap speaker ho — mic muted hai, bolne ke liye Unmute dabao' : '🎤 Ab aap bol sakte ho');
+  return true;
+}
+async function voiceStopSpeaking(v){
+  if (voice !== v || !v.speaker) return;
+  v.speaker = false; v.muted = false;
+  for (const e of v.pcs.values()){ try{ await e.tr?.sender.replaceTrack(null); }catch(_){} }
+  v.levels.delete(v.myId);
+  v.localStream?.getTracks().forEach(t => t.stop());
+  v.localStream = null; v.localTrack = null;
+  await voiceTrack();
+  voiceSyncConnections(v);
+  voiceNotify();
+}
+async function voiceToggleMute(v){
+  if (voice !== v || !v.speaker || !v.localTrack) return;
+  v.muted = !v.muted; v.localTrack.enabled = !v.muted;
+  await voiceTrack(); voiceNotify();
+}
+async function voiceToggleHand(v){
+  if (voice !== v) return;
+  if (v.speaker){ if (!voiceIsHostUid(v.myId)) await voiceStopSpeaking(v); return; }   // speaker: "Step down"
+  if (v.hand){ v.hand = false; voiceDbHand(v, false); await voiceTrack(); voiceNotify(); return; }
+  const hostHere = [...v.peers.keys()].some(uid => uid !== v.myId && voiceIsHostUid(uid));
+  if (!hostHere){
+    if (voiceSpeakerCount(v) >= VOICE_MAX_SPEAKERS){ toast('6 speaker pehle se hain — thoda ruko'); return; }
+    await voiceBecomeSpeaker(v);
+    return;
+  }
+  v.hand = true; voiceDbHand(v, true);
+  await voiceTrack(); voiceNotify();
+  toast('✋ Hand raise ho gaya — host/teacher allow karenge');
+}
+function voiceAllow(v, uid){
+  if (voiceSpeakerCount(v) >= VOICE_MAX_SPEAKERS){ toast('6 speaker ho chuke hain — pehle kisi ko listener banao'); return; }
+  voiceCtl(v, uid, 'grant');
+}
+function voiceOnCtl(v, m){
+  if (voice !== v || !m || m.to !== v.myId || !voiceIsHostUid(m.from)) return;
+  if (m.type === 'grant'){ if (!v.speaker) voiceBecomeSpeaker(v); }
+  else if (m.type === 'revoke'){
+    if (v.hand){ v.hand = false; voiceDbHand(v, false); voiceTrack(); }
+    if (v.speaker && !voiceIsHostUid(v.myId)){ voiceStopSpeaking(v); toast('Host ne aapko listener bana diya'); }
+    else voiceNotify();
+  }
+  else if (m.type === 'result'){
+    v.result = { stars: Math.max(0, Math.min(5, parseInt(m.stars, 10) || 0)) };
+    toast(v.result.stars ? '⭐ Teacher ne ' + v.result.stars + '/5 diya' : 'Teacher ne aapka turn complete kiya');
+    voiceNotify();
+  }
+}
+
+/* ---------- join / leave ---------- */
+async function startCall(roomId, room, roomType = 'study'){
+  if (!state.session){ toast('Voice room ke liye login karo'); return; }
+  if (!window.RTCPeerConnection){ toast('Ye browser voice call support nahi karta'); return; }
+  if (voice){
+    if (voice.roomId === roomId && voice.roomType === roomType){ voiceNotify(); return; }
     endCall();
   }
-  try{
-    await loadJitsiScript();
-  }catch(err){ toast(err.message); return; }
-
-  if (state.call.jitsi){ try{ state.call.jitsi.dispose(); }catch(e){} }
-  container.innerHTML = '<div style="height:100%;display:grid;place-items:center;color:var(--rd-muted);">Connecting to video call…</div>';
-
-  const safeCode = String(room.room_code || roomId).replace(/[^a-zA-Z0-9_-]/g,'-');
-  const roomName = `TEN-${roomType}-${safeCode}-${String(roomId).slice(0,8)}`;
-
-  try{
-    state.call.jitsi = new window.JitsiMeetExternalAPI(JITSI_DOMAIN, {
-      roomName,
-      parentNode: container,
-      width: '100%',
-      height: '100%',
-      userInfo: { displayName: state.profile?.name || state.profile?.username || 'Student' },
-      configOverwrite: {
-        prejoinPageEnabled: false,
-        prejoinConfig: { enabled: false },
-        requireDisplayName: false,
-        disableDeepLinking: true,
-        startWithVideoMuted: false,
-        startWithAudioMuted: false,
-        enableWelcomePage: false,
-        hideLobbyButton: true,
-        disableAP: false
-      },
-      interfaceConfigOverwrite: {
-        SHOW_JITSI_WATERMARK: false,
-        SHOW_WATERMARK_FOR_GUESTS: false,
-        MOBILE_APP_PROMO: false
+  const myId = state.session.user.id;
+  const v = voice = {
+    roomId, roomType, room, myId, channel: null,
+    peers: new Map(), pcs: new Map(), early: {}, levels: new Map(),
+    speaker: false, hand: false, muted: false, localStream: null, localTrack: null, actx: null, levelTimer: null,
+    spot: null, result: null
+  };
+  state.call.active = true; state.call.roomId = roomId; state.call.roomType = roomType;
+  v.channel = supabase.channel('voice-' + roomType + '-' + roomId, { config: { presence: { key: myId }, broadcast: { self: false } } });
+  v.channel
+    .on('presence', { event: 'sync' }, () => voiceOnSync(v))
+    .on('broadcast', { event: 'sig' }, ({ payload }) => voiceOnSig(v, payload))
+    .on('broadcast', { event: 'ctl' }, ({ payload }) => voiceOnCtl(v, payload))
+    .subscribe(async status => {
+      if (voice !== v) return;
+      if (status === 'SUBSCRIBED'){
+        await voiceTrack();
+        if (voiceIsHostUid(myId)) await voiceBecomeSpeaker(v, { startMuted: true });  // host/teacher seedha speaker, par mic muted se shuru
+        voiceNotify();
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT'){
+        toast('Voice room connect nahi ho paya — internet check karke dobara try karo');
+        if (voice === v) endCall();
       }
     });
-    state.call.active = true;
-    state.call.roomId = roomId;
-    state.call.roomType = roomType;
-    state.call.jitsi.addEventListener('videoConferenceLeft', () => {
-      if (state.call.roomId === roomId) endCall();
-    });
-    state.call.jitsi.addEventListener('readyToClose', () => {
-      if (state.call.roomId === roomId) endCall();
-    });
-    renderCallButtons();
-  }catch(err){
-    state.call.jitsi = null;
-    state.call.active = false;
-    state.call.roomId = null;
-    state.call.roomType = null;
-    container.innerHTML = '';
-    renderCallButtons();
-    toast('Could not start the video call. Please try again.');
-    console.error('[video-call]', err);
-  }
+  v.levelTimer = setInterval(() => { if (voice === v) voiceLevelTick(v); }, 250);
+  voiceNotify();
 }
-
 function endCall(){
-  const old = state.call.jitsi;
-  state.call.jitsi = null;
-  state.call.active = false;
-  state.call.roomId = null;
-  state.call.roomType = null;
-  if (old){ try{ old.dispose(); }catch(e){} }
-  const container = document.getElementById('jitsiContainer');
-  if (container) container.innerHTML = container.closest('.call-panel-inline') ? `<div class="call-placeholder">📹<span>Class ki video call yahan dikhegi.<br>"Start / join" dabao.</span></div>` : '';
-  renderCallButtons();
+  const v = voice; voice = null;
+  state.call.active = false; state.call.roomId = null; state.call.roomType = null;
+  if (v){
+    clearInterval(v.levelTimer);
+    for (const uid of [...v.pcs.keys()]) voiceClosePc(v, uid);
+    v.localStream?.getTracks().forEach(t => t.stop());
+    try{ v.actx?.close(); }catch(e){}
+    try{ supabase.removeChannel(v.channel); }catch(e){}
+    if (v.hand) voiceDbHand(v, false);
+  }
+  voiceNotify();
 }
 
-function renderCallButtons(){
-  const startBtn = document.getElementById('startCallBtn');
-  const leaveBtn = document.getElementById('leaveCallBtn');
-  if (startBtn) startBtn.style.display = state.call.active ? 'none' : 'inline-flex';
-  if (leaveBtn) leaveBtn.style.display = state.call.active ? 'inline-flex' : 'none';
-  const fsBtn = document.getElementById('callFsBtn');
-  if (fsBtn) fsBtn.style.display = state.call.active ? 'inline-flex' : 'none';
+/* ---------- Oral test / Interview / Revise (host ek student ko sawal deta hai) ---------- */
+const VOICE_SPOT_LABEL = { oral: '🗣️ Oral test', interview: '🎤 Interview', revise: '🔁 Revise topic' };
+async function voiceStartSpot(v, o){
+  if (voice !== v || !voiceIsHostUid(v.myId)) return;
+  if (!o.uid){ toast('Pehle student chuno'); return; }
+  if (!String(o.text || '').trim()){ toast('Sawal ya topic likho'); return; }
+  const p = v.peers.get(o.uid);
+  if (!p){ toast('Ye student abhi voice room mein nahi hai'); return; }
+  v.spot = { uid: o.uid, name: p.name || 'Student', text: String(o.text).trim().slice(0, 400), mode: VOICE_SPOT_LABEL[o.mode] ? o.mode : 'oral', endsAt: o.secs ? Date.now() + o.secs * 1000 : 0 };
+  v.result = null;
+  if (!p.speaker) voiceAllow(v, o.uid);   // student ko bolne ki permission (6 ki limit ke andar)
+  await voiceTrack();
+  voiceNotify();
 }
+function voiceFinishSpot(v, stars){
+  const sp = v.spot; if (!sp) return;
+  v.spot = null;
+  voiceCtl(v, sp.uid, 'result', { stars: stars || 0 });
+  voiceCtl(v, sp.uid, 'revoke');
+  voiceTrack();
+  voiceNotify();
+}
+function dSpotRender(){
+  const el = document.getElementById('dSpotBanner'); if (!el) return;
+  const v = (voice && voice.roomType === 'discussion') ? voice : null;
+  if (!v){ el.innerHTML = ''; return; }
+  voiceInjectStyles();
+  const iAmHost = voiceIsHostUid(v.myId);
+  let spot = null;
+  if (iAmHost) spot = v.spot;
+  else for (const [uid, p] of v.peers){ if (p.spot && voiceIsHostUid(uid)){ spot = p.spot; break; } }
+  let html = '';
+  if (spot){
+    const mine = spot.uid === v.myId;
+    html += `<div class="vc-spot ${mine ? 'vc-spot-me' : ''}">
+      <div class="vc-spot-top"><b>${VOICE_SPOT_LABEL[spot.mode] || '🎯 Turn'}</b> · ${esc(spot.name)}${mine ? ' — <b>aapki baari hai! 🎤</b>' : ''} <span id="vcSpotTimer" data-end="${+spot.endsAt || 0}"></span></div>
+      <div class="vc-spot-q">${esc(spot.text)}</div>
+      ${iAmHost ? `<div class="vc-spot-act">Rating do aur khatam karo: ${[1,2,3,4,5].map(n => `<button class="vc-star" data-stars="${n}">⭐${n}</button>`).join('')} <button class="vc-star" data-stars="0">Bina rating ke khatam</button></div>` : ''}
+    </div>`;
+  }
+  if (v.result){
+    html += `<div class="vc-spot vc-spot-me"><div class="vc-spot-top"><b>${v.result.stars ? '⭐ Teacher feedback: ' + v.result.stars + '/5' : '✅ Aapka turn complete hua'}</b> <button class="vc-star" data-dismiss="1">✕</button></div></div>`;
+  }
+  el.innerHTML = html;
+  el.querySelectorAll('[data-stars]').forEach(b => b.addEventListener('click', () => voiceFinishSpot(v, parseInt(b.dataset.stars, 10) || 0)));
+  el.querySelector('[data-dismiss]')?.addEventListener('click', () => { v.result = null; dSpotRender(); });
+}
+
+/* ---------- Discussion room whiteboard (sirf host/teacher likhta hai, baaki live dekhte hain) ----------
+   Koi table nahi: strokes Supabase Realtime broadcast se jaate hain. Board save nahi hota — room chhodne par mit jaata hai. */
+let dboard = null;
+const DBOARD_COLORS = ['#33E0FF', '#B084F7', '#FF5D8F', '#FFD36B', '#5BFFA8', '#FFFFFF'];
+function dboardIsAuthor(d, m){
+  const r = d.room;
+  return !!m && (m.from === r.host_id || m.from === r.teacher_id || m.from === r.created_by || m.adm === true);
+}
+function dboardClean(st){
+  const c = /^#[0-9a-fA-F]{3,8}$/.test(st.c) ? st.c : '#FFFFFF';
+  const sz = Math.max(1, Math.min(40, +st.s || 3));
+  const p = Array.isArray(st.p) ? st.p.filter(q => Array.isArray(q) && isFinite(q[0]) && isFinite(q[1])).map(q => [Math.max(0, Math.min(1, +q[0])), Math.max(0, Math.min(1, +q[1]))]) : [];
+  return { id: String(st.id || '').slice(0, 40), c, s: sz, e: !!st.e, p };
+}
+function dboardSend(d, event, payload){
+  try{ d.channel.send({ type: 'broadcast', event, payload: { ...payload, from: d.myId, adm: state.profile?.role === 'admin' } }); }catch(e){}
+}
+function dboardDraw(d, st, from){
+  const ctx = d.ctx; if (!ctx || !st.p.length) return;
+  const W = d.canvas.width, H = d.canvas.height;
+  ctx.save();
+  ctx.globalCompositeOperation = st.e ? 'destination-out' : 'source-over';
+  ctx.strokeStyle = st.c; ctx.fillStyle = st.c; ctx.lineWidth = st.e ? st.s * 4 : st.s; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const p = st.p;
+  if (p.length === 1){ ctx.beginPath(); ctx.arc(p[0][0] * W, p[0][1] * H, ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill(); }
+  else {
+    const start = Math.max(from - 1, 0);
+    ctx.beginPath(); ctx.moveTo(p[start][0] * W, p[start][1] * H);
+    for (let i = start + 1; i < p.length; i++) ctx.lineTo(p[i][0] * W, p[i][1] * H);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function dboardRedraw(d){
+  if (!d.ctx) return;
+  d.ctx.clearRect(0, 0, d.canvas.width, d.canvas.height);
+  d.strokes.forEach(st => dboardDraw(d, st, 0));
+}
+function dboardOnSeg(d, m){
+  if (dboard !== d || !dboardIsAuthor(d, m) || !Array.isArray(m.p)) return;
+  let st = d.byId.get(m.id);
+  if (!st){
+    st = dboardClean({ id: m.id, c: m.c, s: m.s, e: m.e, p: [] });
+    d.byId.set(st.id, st); d.strokes.push(st);
+    if (d.strokes.length > 4000){ const old = d.strokes.shift(); d.byId.delete(old.id); dboardRedraw(d); }
+  }
+  const add = dboardClean({ ...m, id: st.id }).p;
+  const from = st.p.length; st.p.push(...add);
+  dboardDraw(d, st, from);
+}
+function dboardOnClear(d, m){
+  if (dboard !== d || !dboardIsAuthor(d, m)) return;
+  d.strokes = []; d.byId = new Map(); dboardRedraw(d);
+}
+function dboardPackFull(d){
+  const out = []; let size = 0;
+  for (let i = d.strokes.length - 1; i >= 0; i--){
+    size += JSON.stringify(d.strokes[i]).length;
+    if (size > 180000) break;       // Realtime message size limit ke andar
+    out.unshift(d.strokes[i]);
+  }
+  return out;
+}
+function dboardOnReq(d, m){
+  if (dboard !== d || !m || m.from === d.myId || !d.strokes.length) return;
+  const iAmAuthor = dboardIsAuthor(d, { from: d.myId, adm: state.profile?.role === 'admin' });
+  const send = () => dboardSend(d, 'full', { strokes: dboardPackFull(d) });
+  if (iAmAuthor) send();
+  else setTimeout(() => { if (dboard === d && !d.sawFull && d.strokes.length) send(); }, 1500);   // host na ho to doosre bacche board bhej dete hain
+}
+function dboardOnFull(d, m){
+  if (dboard !== d || !m) return;
+  d.sawFull = true;
+  if (d.strokes.length || !Array.isArray(m.strokes)) return;
+  d.strokes = m.strokes.slice(-4000).map(dboardClean).filter(st => st.p.length);
+  d.byId = new Map(d.strokes.map(st => [st.id, st]));
+  dboardRedraw(d);
+}
+function dboardClose(){
+  if (!dboard) return;
+  try{ supabase.removeChannel(dboard.channel); }catch(e){}
+  dboard = null;
+}
+function dboardEnsure(room){
+  if (dboard && dboard.roomId === room.id) return dboard;
+  dboardClose();
+  const d = dboard = { roomId: room.id, room, myId: state.session.user.id, channel: null, strokes: [], byId: new Map(), canvas: null, ctx: null, sawFull: false, tool: { color: DBOARD_COLORS[0], size: 3, eraser: false } };
+  d.channel = supabase.channel('dboard-' + room.id, { config: { broadcast: { self: false } } });
+  d.channel
+    .on('broadcast', { event: 'seg' }, ({ payload }) => dboardOnSeg(d, payload))
+    .on('broadcast', { event: 'clear' }, ({ payload }) => dboardOnClear(d, payload))
+    .on('broadcast', { event: 'req' }, ({ payload }) => dboardOnReq(d, payload))
+    .on('broadcast', { event: 'full' }, ({ payload }) => dboardOnFull(d, payload))
+    .subscribe(status => { if (status === 'SUBSCRIBED' && dboard === d) dboardSend(d, 'req', {}); });
+  return d;
+}
+function dboardBindDraw(d){
+  const cv = d.canvas; let cur = null, pending = [], timer = null;
+  const pt = e => { const r = cv.getBoundingClientRect(); const f = v => Math.min(1, Math.max(0, +v.toFixed(4))); return [f((e.clientX - r.left) / r.width), f((e.clientY - r.top) / r.height)]; };
+  const flush = () => { if (!cur || !pending.length) return; dboardSend(d, 'seg', { id: cur.id, c: cur.c, s: cur.s, e: cur.e, p: pending }); pending = []; };
+  cv.addEventListener('pointerdown', e => {
+    e.preventDefault(); try{ cv.setPointerCapture(e.pointerId); }catch(_){}
+    const t = d.tool;
+    cur = { id: d.myId.slice(0, 8) + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), c: t.color, s: t.size, e: t.eraser, p: [] };
+    d.strokes.push(cur); d.byId.set(cur.id, cur);
+    const p = pt(e); cur.p.push(p); pending.push(p);
+    dboardDraw(d, cur, 0);
+    timer = setInterval(flush, 70);
+  });
+  cv.addEventListener('pointermove', e => {
+    if (!cur) return;
+    const p = pt(e), from = cur.p.length; cur.p.push(p); pending.push(p);
+    dboardDraw(d, cur, from);
+  });
+  const end = () => { if (!cur) return; flush(); clearInterval(timer); cur = null; };
+  cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
+}
+function renderBoardTab(body, room, perms){
+  const d = dboardEnsure(room);
+  const can = !!perms.canModerate;
+  body.innerHTML = `
+    <div class="rd-panel">
+      ${can ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        ${DBOARD_COLORS.map(c => `<button data-bcolor="${c}" title="${c}" style="width:26px;height:26px;border-radius:50%;border:2px solid ${c === d.tool.color && !d.tool.eraser ? '#fff' : 'transparent'};background:${c};cursor:pointer;"></button>`).join('')}
+        <input type="range" id="dbSize" min="1" max="12" value="${d.tool.size}" style="width:90px;">
+        <button class="rd-btn btn-sm ${d.tool.eraser ? 'active' : ''}" id="dbEraser">Eraser</button>
+        <button class="rd-btn btn-sm" id="dbClear" style="color:#FF5D8F;">Clear board</button>
+      </div>` : `<p class="rd-sub" style="margin:0 0 8px;">👀 Teacher/host board par likh rahe hain — aapko live dikhega.</p>`}
+      <canvas id="dbCanvas" width="960" height="540" style="width:100%;aspect-ratio:16/9;background:#0b1020;border:1px solid var(--rd-border);border-radius:12px;touch-action:none;display:block;${can ? 'cursor:crosshair;' : ''}"></canvas>
+    </div>`;
+  d.canvas = body.querySelector('#dbCanvas'); d.ctx = d.canvas.getContext('2d');
+  dboardRedraw(d);
+  if (!can) return;
+  dboardBindDraw(d);
+  body.querySelectorAll('[data-bcolor]').forEach(b => b.addEventListener('click', () => { d.tool.color = b.dataset.bcolor; d.tool.eraser = false; renderBoardTab(body, room, perms); }));
+  body.querySelector('#dbSize').addEventListener('input', e => { d.tool.size = +e.target.value; });
+  body.querySelector('#dbEraser').addEventListener('click', () => { d.tool.eraser = !d.tool.eraser; renderBoardTab(body, room, perms); });
+  body.querySelector('#dbClear').addEventListener('click', () => {
+    d.strokes = []; d.byId = new Map(); dboardRedraw(d); dboardSend(d, 'clear', {});
+  });
+}
+
+/* ---------- UI ---------- */
+function voiceNotify(){
+  if (voicePanel && voicePanel.el && voicePanel.el.isConnected) voiceRenderBody();
+  try{ dSpotRender(); }catch(e){}
+}
+function voiceInjectStyles(){
+  if (voiceStylesDone) return; voiceStylesDone = true;
+  const s = document.createElement('style');
+  s.textContent = `
+  .vc-body{display:flex;flex-direction:column;gap:10px;padding-top:8px;max-height:360px;overflow-y:auto;}
+  .vc-empty{display:grid;place-items:center;text-align:center;gap:6px;padding:20px 10px;color:var(--rd-muted,#8B93B8);font-size:13px;line-height:1.55;}
+  .vc-empty b{font-size:26px;font-weight:400;}
+  .vc-stats{font-size:11.5px;color:var(--rd-muted,#8B93B8);}
+  .vc-sec{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--rd-muted,#8B93B8);margin:2px 0 4px;}
+  .vc-list{display:flex;flex-direction:column;gap:5px;}
+  .vc-row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:10px;border:1px solid var(--rd-border,rgba(120,150,255,.18));background:rgba(255,255,255,.03);transition:box-shadow .15s,border-color .15s;}
+  .vc-row.vc-speaking{border-color:#34d399;box-shadow:0 0 0 2px rgba(52,211,153,.35);}
+  .vc-av{width:28px;height:28px;border-radius:50%;overflow:hidden;display:grid;place-items:center;font-size:11px;font-weight:700;background:rgba(124,92,255,.4);color:#fff;flex:none;}
+  .vc-name{flex:1;min-width:0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--rd-text,inherit);}
+  .vc-badge{font-size:10px;color:var(--amber,#E8981F);font-weight:700;margin-left:4px;}
+  .vc-mini{border:1px solid var(--rd-border,rgba(255,255,255,.2));background:transparent;color:inherit;border-radius:8px;padding:3px 8px;font-size:11px;cursor:pointer;flex:none;}
+  .vc-mini-ok{background:#16a34a;border-color:#16a34a;color:#fff;}
+  .vc-listeners{font-size:12px;line-height:1.7;color:var(--rd-muted,#8B93B8);}
+  .vc-controls{display:flex;gap:8px;flex-wrap:wrap;}
+  .vc-spot-form{border:1px solid var(--rd-border,rgba(120,150,255,.18));border-radius:10px;padding:8px 10px;}
+  .vc-spot-form summary{cursor:pointer;font-size:12.5px;font-weight:600;color:var(--rd-text,inherit);}
+  .vc-form{display:flex;flex-direction:column;gap:7px;margin-top:8px;}
+  .vc-form select,.vc-form textarea{background:rgba(255,255,255,.06);border:1px solid var(--rd-border,rgba(120,150,255,.18));color:var(--rd-text,inherit);border-radius:8px;padding:7px 9px;font-size:12.5px;font-family:inherit;}
+  .vc-spot{margin:10px 0;padding:12px 14px;border-radius:14px;border:1px solid #FFD36B;background:rgba(255,211,107,.08);color:var(--rd-text,inherit);}
+  .vc-spot-me{border-color:#34d399;background:rgba(52,211,153,.12);}
+  .vc-spot-top{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13px;}
+  .vc-spot-q{margin-top:6px;font-size:14px;line-height:1.5;font-weight:600;}
+  .vc-spot-act{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:12px;color:var(--rd-muted,#8B93B8);}
+  .vc-star{border:1px solid var(--rd-border,rgba(255,255,255,.2));background:transparent;color:inherit;border-radius:8px;padding:3px 9px;font-size:12px;cursor:pointer;}
+  `;
+  document.head.appendChild(s);
+}
+function voiceRenderBody(){
+  const P = voicePanel; if (!P || !P.el) return;
+  const body = P.el.querySelector('#vcBody'); if (!body) return;
+  const startBtn = P.el.querySelector('#startCallBtn');
+  const leaveBtn = P.el.querySelector('#leaveCallBtn');
+  const v = (voice && voice.roomId === P.room.id && voice.roomType === P.roomType) ? voice : null;
+  if (startBtn) startBtn.style.display = v ? 'none' : 'inline-flex';
+  if (leaveBtn) leaveBtn.style.display = v ? 'inline-flex' : 'none';
+  if (!v){
+    body.innerHTML = `<div class="vc-empty"><b>🎙️</b><span>Voice room join karo.<br>Sunne ke liye bas join karo, bolne ke liye ✋ hand raise karo.</span></div>`;
+    return;
+  }
+  const me = v.myId;
+  const all = new Map(v.peers); all.set(me, voiceMyPresence());
+  const people = [...all.entries()].map(([uid, p]) => ({ ...p, uid }));
+  const iAmHost = voiceIsHostUid(me);
+  const speakers = people.filter(p => p.speaker);
+  const hands = people.filter(p => p.hand && !p.speaker);
+  const listeners = people.filter(p => !p.speaker && !p.hand);
+  const row = (p, actions) => `
+    <div class="vc-row" data-vuid="${esc(p.uid)}">
+      <span class="vc-av">${avatarInner({ avatar_url: p.avatar_url, name: p.name })}</span>
+      <span class="vc-name">${esc(p.name || 'Student')}${p.uid === me ? ' (you)' : ''}${voiceIsHostUid(p.uid) ? ` <span class="vc-badge">✦ ${voiceRoleLabel(p.uid)}</span>` : ''}${p.speaker && p.muted ? ' 🔇' : ''}</span>
+      ${actions || ''}
+    </div>`;
+  const speakerRows = speakers.map(p => row(p, (iAmHost && p.uid !== me && !voiceIsHostUid(p.uid)) ? `<button class="vc-mini" data-act="revoke" data-uid="${esc(p.uid)}">Listener banao</button>` : '')).join('');
+  const handRows = hands.map(p => row(p, iAmHost ? `<button class="vc-mini vc-mini-ok" data-act="allow" data-uid="${esc(p.uid)}">Allow</button>` : '<span title="Hand raised">✋</span>')).join('');
+  const hostHere = people.some(p => voiceIsHostUid(p.uid));
+  const prev = {
+    open: body.querySelector('.vc-spot-form')?.open, mode: body.querySelector('#vcSpotMode')?.value,
+    student: body.querySelector('#vcSpotStudent')?.value, text: body.querySelector('#vcSpotText')?.value, time: body.querySelector('#vcSpotTime')?.value
+  };
+  const studentOpts = people.filter(p => p.uid !== me && !voiceIsHostUid(p.uid)).map(p => `<option value="${esc(p.uid)}">${esc(p.name || 'Student')}</option>`).join('');
+  const spotForm = (iAmHost && P.roomType === 'discussion' && !v.spot) ? `
+    <details class="vc-spot-form">
+      <summary>🎯 Oral test / Interview / Revise — ek student ko sawal do</summary>
+      <div class="vc-form">
+        <select id="vcSpotMode"><option value="oral">🗣️ Oral test</option><option value="interview">🎤 Interview</option><option value="revise">🔁 Revise topic</option></select>
+        <select id="vcSpotStudent"><option value="">Student chuno (voice mein jude hue)</option>${studentOpts}</select>
+        <textarea id="vcSpotText" rows="2" maxlength="400" placeholder="Sawal ya topic likho, jaise: Newton ke teeno laws apne shabdon mein samjhao"></textarea>
+        <select id="vcSpotTime"><option value="0">Timer nahi</option><option value="60">1 min</option><option value="120">2 min</option><option value="180">3 min</option><option value="300">5 min</option></select>
+        <button class="rd-btn rd-btn-primary btn-sm" id="vcSpotStart">▶ Start</button>
+      </div>
+    </details>` : '';
+  body.innerHTML = `
+    <div class="vc-stats">Speakers ${speakers.length}/${VOICE_MAX_SPEAKERS} · ✋ ${hands.length} · Listeners ${listeners.length}${hostHere ? '' : ' · Host abhi room mein nahi hai — hand raise karte hi bol sakte ho'}</div>
+    <div class="vc-controls">
+      ${v.speaker ? `<button class="rd-btn btn-sm ${v.muted ? '' : 'rd-btn-primary'}" id="vcMute">${v.muted ? '🔇 Unmute' : '🎤 Mute'}</button>` : ''}
+      ${iAmHost ? '' : `<button class="rd-btn btn-sm ${v.hand ? 'rd-btn-primary' : ''}" id="vcHand">${v.speaker ? '⬇️ Step down' : (v.hand ? '✋ Lower hand' : '✋ Raise hand')}</button>`}
+    </div>
+    <div><p class="vc-sec">Speakers</p><div class="vc-list">${speakerRows || '<span class="vc-listeners">Abhi koi speaker nahi.</span>'}</div></div>
+    ${hands.length ? `<div><p class="vc-sec">✋ Hand raised</p><div class="vc-list">${handRows}</div></div>` : ''}
+    ${spotForm}
+    ${listeners.length ? `<div><p class="vc-sec">Listeners</p><div class="vc-listeners">${listeners.map(p => esc(p.name || 'Student') + (p.uid === me ? ' (you)' : '')).join(' · ')}</div></div>` : ''}
+  `;
+  if (prev.open) { const d = body.querySelector('.vc-spot-form'); if (d) d.open = true; }
+  if (prev.mode) body.querySelector('#vcSpotMode').value = prev.mode;
+  if (prev.student && body.querySelector('#vcSpotStudent')) body.querySelector('#vcSpotStudent').value = prev.student;
+  if (prev.text && body.querySelector('#vcSpotText')) body.querySelector('#vcSpotText').value = prev.text;
+  if (prev.time && body.querySelector('#vcSpotTime')) body.querySelector('#vcSpotTime').value = prev.time;
+  body.querySelector('#vcSpotStart')?.addEventListener('click', () => voiceStartSpot(v, {
+    uid: body.querySelector('#vcSpotStudent').value, text: body.querySelector('#vcSpotText').value,
+    mode: body.querySelector('#vcSpotMode').value, secs: parseInt(body.querySelector('#vcSpotTime').value, 10) || 0
+  }));
+  body.querySelector('#vcMute')?.addEventListener('click', () => voiceToggleMute(v));
+  body.querySelector('#vcHand')?.addEventListener('click', () => voiceToggleHand(v));
+  body.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click', () => {
+    if (b.dataset.act === 'allow') voiceAllow(v, b.dataset.uid);
+    else if (b.dataset.act === 'revoke') voiceCtl(v, b.dataset.uid, 'revoke');
+  }));
+}
+
 
 async function loadWhiteboardStrokes(roomId){
   const { data } = await supabase.from('study_room_whiteboard_strokes').select('*').eq('room_id', roomId).order('created_at');
@@ -615,10 +1174,13 @@ function setupWhiteboardCanvas(canvas, roomId){
   }
   canvas.addEventListener('mousedown', start);
   canvas.addEventListener('mousemove', move);
+  if (canvas._wbMouseUp) window.removeEventListener('mouseup', canvas._wbMouseUp);
+  canvas._wbMouseUp = end;
   window.addEventListener('mouseup', end);
   canvas.addEventListener('touchstart', start, { passive:false });
   canvas.addEventListener('touchmove', move, { passive:false });
   canvas.addEventListener('touchend', end);
+  canvas.addEventListener('touchcancel', end);
 }
 async function clearWhiteboard(roomId){
   await clearWhiteboardDB(roomId);
@@ -713,6 +1275,9 @@ function subscribeRoomChannel(roomId){
       state.roomMessages.push({ ...payload.new, profiles: prof });
       if (state.view === 'rooms' && state.activeRoomId === roomId) drawRoomMessages();
     })
+    .on('postgres_changes', { event:'DELETE', schema:'public', table:'study_room_messages' }, payload => {
+      if (payload.old?.id && state.view === 'rooms' && state.activeRoomId === roomId) removeMessageLive(state.roomMessages, payload.old.id, 'roomMessages', drawRoomMessages);
+    })
     .subscribe();
 }
 
@@ -796,8 +1361,10 @@ async function loadSubjects(){
 }
 
 async function loadNotes(){
-  const { data } = await supabase.from('notes').select('*, subjects(name), topics(name)').eq('is_public', true).order('created_at', { ascending:false });
-  state.notes = data || [];
+  const { data } = await supabase.from('notes').select('*, subjects(name,class_level,edition), topics(name,position)').eq('is_public', true).order('created_at', { ascending:false });
+  // Admin ke apne notes pehle (naye upar), uske baad NCERT chapter notes class/subject/chapter ke order mein
+  const all = data || [];
+  state.notes = [...all.filter(n => !n.chapter_key), ...all.filter(n => n.chapter_key).sort((a, b) => a.chapter_key.localeCompare(b.chapter_key))];
   if (state.session){
     const { data: bms } = await supabase.from('bookmarks').select('note_id').eq('user_id', state.session.user.id);
     state.bookmarkIds = new Set((bms||[]).map(b=>b.note_id));
@@ -1060,6 +1627,10 @@ const SIDE_LINKS = [
   { id:'livetest', label:'Live Test', icon:'timer' },
   { id:'rooms', label:'Study Rooms', icon:'rooms' },
   { id:'discussion', label:'Discussion Rooms', icon:'debate' },
+  { id:'quiz', label:'Brain Battle', icon:'debate' },
+  { id:'board', label:'Solve Board', icon:'clipboard' },
+  { id:'planner', label:'My Planner', icon:'notes' },
+  { id:'support', label:'Support', icon:'notes' },
   { id:'doubts', label:'Public chat', icon:'doubts' },
   { id:'live', label:'Live chat', icon:'live' },
   { id:'private', label:'Chats', icon:'plane' },
@@ -1074,12 +1645,53 @@ const BOTTOM_LINKS = [
   { id:'profile', label:'Profile', icon:'profile' },
 ];
 
-async function go(view){
+/* ============ BACK BUTTON: app ke andar ek-ek step peeche ============
+   Pehle har screen ek hi page thi, isliye Back dabate hi site band ho jaati thi.
+   Ab har naya screen (tab, class, subject, note, chat, room) browser history mein judta hai. */
+let navRestoring = false, navDepth = 0;
+const navKey = x => JSON.stringify([x.v, x.subject, x.studyClass, x.openNote, x.openConvoId, x.room, x.drm, x.chatTab]);
+function navSnapshot(){
+  return { __ten:true, v:state.view, subject:state.subject || null, studyClass:state.studyClass || null, openNote:state.openNote || null,
+           openConvoId:state.openConvoId || null, room:!!state.activeRoomId, drm:!!state.activeDiscussionRoomId, chatTab:state.chatTab || null, d:0 };
+}
+function navPush(){
+  if (navRestoring) return;
+  try{
+    const snap = navSnapshot(), cur = history.state;
+    if (!cur || !cur.__ten){ navDepth = 0; history.replaceState(snap, '', '#' + snap.v); return; }
+    if (navKey(cur) === navKey(snap)) return;
+    snap.d = (cur.d || 0) + 1; navDepth = snap.d;
+    history.pushState(snap, '', '#' + snap.v);
+  }catch(e){}
+}
+function navBack(fallback){ if (navDepth > 0) history.back(); else fallback(); }
+function leaveDiscussionLocal(){
+  if (state.discussionChannel){ try{ supabase.removeChannel(state.discussionChannel); }catch(e){} state.discussionChannel = null; }
+  if (state.call.active) endCall();
+  dboardClose();
+  state.activeDiscussionRoomId = null;
+}
+window.addEventListener('popstate', async e => {
+  const t = e.state; if (!t || !t.__ten) return;
+  navDepth = t.d || 0; navRestoring = true;
+  try{
+    if (state.activeRoomId && !(t.v === 'rooms' && t.room)){ cleanupRoomSession(); state.activeRoomId = null; }
+    if (state.activeDiscussionRoomId && !(t.v === 'discussion' && t.drm)) leaveDiscussionLocal();
+    state.view = t.v; state.subject = t.subject; state.studyClass = t.studyClass; state.openNote = t.openNote; state.openConvoId = t.openConvoId;
+    if (t.chatTab) state.chatTab = t.chatTab;
+    document.querySelectorAll('.modal-backdrop,.modal-overlay').forEach(m => { try{ closeModal(); }catch(_){} });
+    await renderRoute();
+  } finally { navRestoring = false; }
+});
+
+async function go(view, opts = {}){
   if (['doubts','live','private'].includes(view)) state.chatTab = view;
   state.view = view;
-  state.subject = null;
-  state.openNote = null;
-  state.openConvoId = null;
+  if (!opts.keep){      // keep:true = pehle se set kiya hua note / subject / chat band mat karo
+    state.subject = null;
+    state.openNote = null;
+    state.openConvoId = null;
+  }
   window.scrollTo({ top:0, behavior:'instant' });
   await renderRoute();
 }
@@ -1143,11 +1755,118 @@ function renderChrome(){
 }
 
 /* ============ VIEWS ============ */
+// ---- Notes: formatted body, mind map, PDF ----
+const MM_COLORS = ['#2F7DF6','#E8981F','#16A34A','#D946EF','#EF4444','#0EA5A4'];
+const MM_CSS = '.mm{display:flex;align-items:center;gap:22px;margin:14px 0}'
+ + '.mm-root{flex:none;max-width:170px;text-align:center;padding:18px 16px;border-radius:50%/42%;background:linear-gradient(135deg,#6D5BFF,#33C3FF);color:#fff;font-weight:700;font-size:15px;line-height:1.25;box-shadow:0 6px 18px rgba(80,90,255,.35)}'
+ + '.mm-branches{display:flex;flex-direction:column;gap:12px;border-left:3px solid #c9d1ff;padding-left:18px}'
+ + '.mm-branch{display:flex;align-items:center;gap:12px;position:relative}'
+ + '.mm-branch::before{content:"";position:absolute;left:-18px;top:50%;width:18px;height:3px;background:#c9d1ff}'
+ + '.mm-b{flex:none;min-width:120px;max-width:170px;padding:8px 12px;border-radius:12px;background:var(--c);color:#fff;font-weight:700;font-size:13px;text-align:center}'
+ + '.mm-leaves{list-style:none;margin:0;padding:0 0 0 12px;display:flex;flex-direction:column;gap:5px;border-left:2px solid var(--c)}'
+ + '.mm-leaves li{font-size:12.5px;line-height:1.35;padding:4px 9px;border-radius:8px;background:rgba(127,127,127,.12);border:1px solid var(--c)}'
+ + '@media(max-width:640px){.mm{flex-direction:column;align-items:stretch}.mm-root{align-self:center;max-width:none}.mm-branch{flex-direction:column;align-items:flex-start}.mm-leaves{padding-left:10px}}';
+(function injectNoteStyles(){
+  const st = document.createElement('style');
+  st.textContent = MM_CSS + '.reader-page h4.note-h{margin:18px 0 6px;font-size:15px}.reader-page ul.note-ul{margin:4px 0 10px 18px;padding:0;line-height:1.6}'
+    + '.note-fig{margin:14px 0;text-align:center}.note-fig img{max-width:100%;height:auto;border-radius:12px;border:1px solid rgba(127,127,127,.3);background:#fff}.note-fig figcaption{font-size:12px;opacity:.75;margin-top:4px}'
+    + '.mm-block[data-mode=map] .mm-list{display:none}.mm-block[data-mode=list] .mm-map{display:none}.mm-map{overflow-x:auto;border-radius:12px;border:1px solid rgba(127,127,127,.3);background:#fff}.mm-map svg{display:block;min-width:900px;width:100%;height:auto}'
+    + '.mm-toggle{display:flex;gap:8px;margin:6px 0 10px}.mm-toggle button{border:1px solid rgba(127,127,127,.4);background:transparent;color:inherit;border-radius:999px;padding:5px 12px;font-size:12px;cursor:pointer}'
+    + '.mm-block[data-mode=map] .mm-toggle [data-mm=map],.mm-block[data-mode=list] .mm-toggle [data-mm=list]{background:#2F7DF6;color:#fff;border-color:#2F7DF6}';
+  document.head.appendChild(st);
+})();
+function mmWrapText(str, max){
+  const words = String(str).split(/\s+/), lines = []; let cur = '';
+  for (const w of words){ if (cur && (cur + ' ' + w).length > max){ lines.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w; }
+  if (cur) lines.push(cur);
+  return lines.slice(0, 3);
+}
+function mmSvgText(x, y, lines, size, fill, weight){
+  const lh = size + 3, y0 = y - (lines.length - 1) * lh / 2 + size * 0.35;
+  return lines.map((l, i) => `<text x="${x}" y="${(y0 + i * lh).toFixed(1)}" font-size="${size}" text-anchor="middle" fill="${fill}" font-weight="${weight}">${esc(l)}</text>`).join('');
+}
+// Asli mind-map diagram: beech mein chapter, dono taraf branches, har branch ke points
+function mindmapSVG(mm){
+  const B = mm.branches, SLOT = 48, LW = 250, BW = 170, GAP = 60, W = 1280, cx = W / 2;
+  const right = [], left = [];
+  B.forEach((b, i) => (i % 2 === 0 ? right : left).push({ b, i }));
+  const slots = arr => arr.reduce((t, x) => t + Math.max(1, (x.b.c || []).length), 0);
+  const H = Math.max(slots(right), slots(left), 4) * SLOT + 70, cy = H / 2;
+  let out = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" font-family="Arial,Helvetica,sans-serif"><defs><linearGradient id="mmg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6D5BFF"/><stop offset="1" stop-color="#33C3FF"/></linearGradient></defs><rect width="${W}" height="${H}" rx="16" fill="#ffffff"/>`;
+  const place = (arr, dir) => {
+    let y = (H - slots(arr) * SLOT) / 2;
+    arr.forEach(({ b, i }) => {
+      const n = Math.max(1, (b.c || []).length), h = n * SLOT, by = y + h / 2, col = MM_COLORS[i % MM_COLORS.length];
+      const bx0 = cx + dir * 130, bx1 = bx0 + dir * BW, lx0 = bx1 + dir * GAP, lx1 = lx0 + dir * LW;
+      out += `<path d="M${cx + dir * 92},${cy} C${cx + dir * 125},${cy} ${bx0 - dir * 30},${by} ${bx0},${by}" stroke="${col}" stroke-width="4" fill="none"/>`;
+      out += `<rect x="${Math.min(bx0, bx1)}" y="${by - 21}" width="${BW}" height="42" rx="12" fill="${col}"/>` + mmSvgText((bx0 + bx1) / 2, by, mmWrapText(b.t, 20).slice(0, 2), 14, '#fff', 'bold');
+      (b.c || []).forEach((lf, j) => {
+        const ly = y + j * SLOT + SLOT / 2;
+        out += `<path d="M${bx1},${by} C${bx1 + dir * 30},${by} ${lx0 - dir * 30},${ly} ${lx0},${ly}" stroke="${col}" stroke-width="2.2" fill="none"/>`;
+        out += `<rect x="${Math.min(lx0, lx1)}" y="${ly - 18}" width="${LW}" height="36" rx="9" fill="#fff" stroke="${col}" stroke-width="1.6"/>` + mmSvgText((lx0 + lx1) / 2, ly, mmWrapText(lf, 36).slice(0, 2), 12.5, '#1b2240', 'normal');
+      });
+      y += h;
+    });
+  };
+  place(right, 1); place(left, -1);
+  out += `<ellipse cx="${cx}" cy="${cy}" rx="98" ry="50" fill="url(#mmg)"/>` + mmSvgText(cx, cy, mmWrapText(mm.center || '', 16), 15, '#fff', 'bold');
+  return out + '</svg>';
+}
+function mindmapBlock(mm){
+  if (!mm || !Array.isArray(mm.branches) || !mm.branches.length) return '';
+  return `<div class="mm-block" data-mode="${window.innerWidth >= 700 ? 'map' : 'list'}">
+    <div class="mm-toggle"><button data-mm="map">🕸 Map view</button><button data-mm="list">📋 List view</button></div>
+    <div class="mm-map">${mindmapSVG(mm)}</div><div class="mm-list">${mindmapHTML(mm)}</div></div>`;
+}
+function bindMindmaps(root){
+  root.querySelectorAll('.mm-toggle button').forEach(b => b.addEventListener('click', () => { b.closest('.mm-block').dataset.mode = b.dataset.mm; }));
+}
+function diagramsHTML(list){
+  if (!Array.isArray(list) || !list.length) return '';
+  return list.filter(d => d && String(d.svg).startsWith('<svg')).map(d =>
+    `<figure class="note-fig"><img alt="${esc(d.t || 'diagram')}" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(d.svg)}"><figcaption>${esc(d.t || '')}</figcaption></figure>`).join('');
+}
+function noteBodyHTML(text){
+  const inline = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  let html = '', inList = false;
+  for (const raw of String(text || '').split('\n')){
+    const l = raw.trimEnd();
+    if (l.startsWith('- ')){ if (!inList){ html += '<ul class="note-ul">'; inList = true; } html += '<li>' + inline(l.slice(2)) + '</li>'; continue; }
+    if (inList){ html += '</ul>'; inList = false; }
+    if (l.startsWith('## ')) html += '<h4 class="note-h">' + inline(l.slice(3)) + '</h4>';
+    else if (l.trim()) html += '<p>' + inline(l) + '</p>';
+  }
+  return html + (inList ? '</ul>' : '');
+}
+function mindmapHTML(mm){
+  if (!mm || !Array.isArray(mm.branches) || !mm.branches.length) return '';
+  return `<div class="mm"><div class="mm-root">${esc(mm.center || '')}</div><div class="mm-branches">${mm.branches.map((b, i) =>
+    `<div class="mm-branch" style="--c:${MM_COLORS[i % MM_COLORS.length]}"><div class="mm-b">${esc(b.t)}</div><ul class="mm-leaves">${(b.c || []).map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>`).join('')}</div></div>`;
+}
+function printNotePdf(n){   // naye tab mein khulta hai -> Print -> "Save as PDF"
+  const w = window.open('', '_blank');
+  if (!w){ toast('Popup block ho gaya — browser mein popup allow karo'); return; }
+  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(n.title)}</title><style>
+    body{font-family:Arial,Helvetica,sans-serif;max-width:800px;margin:24px auto;padding:0 18px;color:#111;line-height:1.55}
+    h1{font-size:22px;margin:0 0 4px}.meta{color:#555;font-size:13px;margin-bottom:14px}
+    h4.note-h{margin:16px 0 6px;color:#1d4ed8;font-size:15px}ul.note-ul{margin:4px 0 8px 18px;padding:0}p{margin:6px 0}
+    ${MM_CSS}.mm-root,.mm-b{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    .foot{margin-top:22px;border-top:1px solid #ddd;padding-top:8px;color:#777;font-size:11px}
+    .note-fig{margin:12px 0;text-align:center;page-break-inside:avoid}.note-fig img{max-width:100%}.note-fig figcaption{font-size:11px;color:#666}svg{max-width:100%;height:auto}
+  </style></head><body><h1>${esc(n.title)}</h1>
+  <div class="meta">${esc(n.subjects?.name || '')}</div>
+  ${n.excerpt ? `<p><em>${esc(n.excerpt)}</em></p>` : ''}${noteBodyHTML(n.content)}
+  ${n.diagrams && n.diagrams.length ? `<h4 class="note-h">Diagrams</h4>${diagramsHTML(n.diagrams)}` : ''}
+  ${n.mindmap ? `<h4 class="note-h">Mind map</h4><div style="page-break-inside:avoid">${mindmapSVG(n.mindmap)}</div>` : ''}
+  <div class="foot">The Extreme Notebook · Study notes</div></body></html>`);
+  w.document.close(); w.focus();
+  setTimeout(() => { try{ w.print(); }catch(e){} }, 400);
+}
 function noteCardHTML(n){
   const bookmarked = state.bookmarkIds.has(n.id);
   const isAdmin = state.profile?.role === 'admin';
   return `<div class="card note-card" data-note="${n.id}">
-    <div class="note-tags">${(n.tags||[]).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}${n.is_premium?'<span class="tag" style="background:var(--amber-soft);color:#7A5410;">Premium</span>':''}${n.file_url?'<span class="tag">📎 File</span>':''}<span class="tag" style="background:var(--hair);color:var(--ink-soft);">${esc(n.subjects?.name||'General')}</span></div>
+    <div class="note-tags">${(n.tags||[]).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}${n.is_premium?'<span class="tag" style="background:var(--amber-soft);color:#7A5410;">Premium</span>':''}${n.file_url?'<span class="tag">📎 File</span>':''}${n.mindmap?'<span class="tag">🧠 Mind map</span>':''}${n.diagrams&&n.diagrams.length?'<span class="tag">📊 Diagram</span>':''}<span class="tag" style="background:var(--hair);color:var(--ink-soft);">${esc(n.subjects?.name||'General')}</span></div>
     <p class="note-title">${esc(n.title)}</p>
     <p class="note-excerpt">${esc(n.excerpt||'')}</p>
     <div class="note-foot">
@@ -1162,7 +1881,7 @@ function noteCardHTML(n){
 function bindNoteCards(scope){
   scope.querySelectorAll('[data-note]').forEach(c=>c.addEventListener('click', e=>{
     if (e.target.closest('[data-bookmark]') || e.target.closest('[data-delete-note]')) return;
-    state.openNote = c.dataset.note; go('notes');
+    state.openNote = c.dataset.note; go('notes', { keep:true });
   }));
   scope.querySelectorAll('[data-delete-note]').forEach(b=>b.addEventListener('click', async e=>{
     e.stopPropagation();
@@ -1274,38 +1993,95 @@ async function renderHome(){
       <div class="tile-icon" style="background:var(--paper);font-size:20px;">${s.icon||'📘'}</div>
       <div class="subject-info"><p class="tile-name">${esc(s.name)}</p><p class="tile-meta">${(s.topics||[]).length} topics</p></div>
     </div>`).join('') || `<div class="empty"><p>No subjects yet — an admin can add some from Supabase.</p></div>`;
-  el.querySelectorAll('[data-subj]').forEach(c=>c.addEventListener('click',()=>{ state.subject=c.dataset.subj; go('study'); }));
+  el.querySelectorAll('[data-subj]').forEach(c=>c.addEventListener('click',()=>{ state.subject=c.dataset.subj; go('study', { keep:true }); }));
   el.querySelector('#homeNotes').innerHTML = state.notes.slice(0,2).map(noteCardHTML).join('') || `<div class="empty"><p>No notes yet.</p></div>`;
   bindNoteCards(el.querySelector('#homeNotes'));
   el.querySelector('#homeDoubts').innerHTML = state.questions.slice(0,1).map(questionCardHTML).join('') || `<div class="empty"><p>No doubts yet.</p></div>`;
   bindQuestionCards(el.querySelector('#homeDoubts'));
 }
 
-function renderStudy(){
+// ---- Study: Class -> Subject -> Chapters (NCERT syllabus) ----
+const STUDY_CLASSES = ['LKG','UKG','1','2','3','4','5','6','7','8','9','10','11','12'];
+const studyClassLabel = c => (c === 'LKG' || c === 'UKG') ? c : 'Class ' + c;
+const studyShortName = sub => String(sub.name).replace(/^Class \S+ · /, '').replace(/ \((Old|New)\)$/, '');
+const STUDY_EDITION_LABEL = { new: '🆕 Naya syllabus · nayi books', old: '📚 Purana syllabus · purani books' };
+function renderStudy(){ renderStudyInner(); navPush(); }
+function renderStudyInner(){
   const el = document.getElementById('view-study');
-  if (!state.subject){
-    el.innerHTML = `<div class="section-head"><h2>Study</h2></div><div id="subjList"></div>`;
-    el.querySelector('#subjList').innerHTML = state.subjects.map(s=>`
-      <div class="card subject-card" data-subj="${s.id}">
-        <div class="tile-icon" style="background:var(--paper);font-size:20px;">${s.icon||'📘'}</div>
-        <div class="subject-info"><p class="tile-name">${esc(s.name)}</p><p class="tile-meta">${(s.topics||[]).length} topics</p></div>
+  const subs = state.subjects || [];
+  const sortTopics = list => [...(list || [])].sort((x, y) => (x.position ?? 99999) - (y.position ?? 99999) || x.id - y.id);
+
+  // 3) Chapters
+  if (state.subject){
+    const sub = subs.find(x => String(x.id) === String(state.subject));
+    if (!sub){ state.subject = null; return renderStudy(); }
+    const cl = sub.class_level;
+    const noteFor = t => (state.notes || []).find(n => n.topic_id === t.id);
+    const rows = sortTopics(sub.topics).map(t => {
+      const nn = noteFor(t);
+      return `<div class="topic-row" data-chnote="${nn ? nn.id : ''}" style="cursor:pointer;"><div><p class="topic-name">${t.position ? t.position + '. ' : ''}${esc(t.name)}</p></div>
+        ${nn ? `<span class="tag">📝 Notes · 🧠 Map${nn.diagrams && nn.diagrams.length ? ' · 📊' : ''}</span>` : '<span class="topic-meta" style="opacity:.6;font-size:12px;">Soon</span>'}<span class="chev">${ICONS.chev}</span></div>`;
+    }).join('');
+    el.innerHTML = `
+      <div class="crumb"><button id="stBack0">Study</button>${cl ? ` / <button id="stBack1">${esc(studyClassLabel(cl))}</button>` : ''} / <span>${esc(studyShortName(sub))}</span></div>
+      <div class="section-head"><h2>${sub.icon || ''} ${esc(studyShortName(sub))}</h2></div>
+      ${sub.book ? `<p class="tile-meta" style="margin:-6px 0 12px;">📖 ${esc(sub.book)}${sub.board ? ' · ' + esc(sub.board) : ''}${sub.edition ? ' · ' + (sub.edition === 'new' ? 'Naya syllabus' : 'Purana syllabus') : ''}</p>` : ''}
+      <div class="card" style="padding:6px 16px;">${rows || '<p class="topic-meta" style="padding:14px 0;">No chapters added yet.</p>'}</div>`;
+    el.querySelectorAll('[data-chnote]').forEach(r => r.addEventListener('click', () => {
+      if (r.dataset.chnote){ state.openNote = r.dataset.chnote; go('notes', { keep:true }); }
+      else toast('Is chapter ke notes jaldi aa rahe hain 📚');
+    }));
+    el.querySelector('#stBack0').addEventListener('click', () => { state.subject = null; state.studyClass = null; renderStudy(); });
+    el.querySelector('#stBack1')?.addEventListener('click', () => { state.subject = null; state.studyClass = cl; if (sub.edition) state.studyEdition = sub.edition; renderStudy(); });
+    return;
+  }
+
+  const classesPresent = STUDY_CLASSES.filter(c => subs.some(x => x.class_level === c));
+  const others = subs.filter(x => !x.class_level);
+
+  // Koi class set nahi hai (purana data) -> pehle jaisi simple list
+  if (!classesPresent.length) state.studyClass = '__other';
+
+  // 2) Subjects of one class
+  if (state.studyClass){
+    const isOther = state.studyClass === '__other';
+    const all = isOther ? others : subs.filter(x => x.class_level === state.studyClass);
+    const editions = [...new Set(all.map(x => x.edition).filter(Boolean))];
+    if (editions.length > 1 && !editions.includes(state.studyEdition)) state.studyEdition = editions.includes('new') ? 'new' : editions[0];
+    const list = editions.length > 1 ? all.filter(x => !x.edition || x.edition === state.studyEdition) : all;
+    el.innerHTML = `
+      ${classesPresent.length ? `<div class="crumb"><button id="stBack0">Study</button> / <span>${isOther ? 'Other' : esc(studyClassLabel(state.studyClass))}</span></div>` : ''}
+      <div class="section-head"><h2>${isOther ? (classesPresent.length ? 'Other subjects' : 'Study') : esc(studyClassLabel(state.studyClass))}</h2></div>
+      ${editions.length > 1 ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin:-4px 0 14px;">${['new','old'].filter(e => editions.includes(e)).map(e => `<button class="btn ${state.studyEdition === e ? 'btn-primary' : 'btn-secondary'} btn-sm" data-edition="${e}">${STUDY_EDITION_LABEL[e]}</button>`).join('')}</div>` : ''}
+      <div id="subjList"></div>`;
+    el.querySelectorAll('[data-edition]').forEach(b => b.addEventListener('click', () => { state.studyEdition = b.dataset.edition; renderStudy(); }));
+    el.querySelector('#subjList').innerHTML = list.map(x => `
+      <div class="card subject-card" data-subj="${x.id}">
+        <div class="tile-icon" style="background:var(--paper);font-size:20px;">${x.icon || '📘'}</div>
+        <div class="subject-info"><p class="tile-name">${esc(isOther ? x.name : studyShortName(x))}</p><p class="tile-meta">${x.book ? esc(x.book) + ' · ' : ''}${(x.topics || []).length} chapters</p></div>
         <span class="chev">${ICONS.chev}</span>
       </div>`).join('') || `<div class="empty"><p>No subjects yet.</p></div>`;
-    el.querySelectorAll('[data-subj]').forEach(c=>c.addEventListener('click',()=>{ state.subject=c.dataset.subj; renderStudy(); }));
-  } else {
-    const s = state.subjects.find(x=>String(x.id)===String(state.subject));
-    el.innerHTML = `
-      <div class="crumb"><button id="backToSubjects">Study</button> / <span>${esc(s.name)}</span></div>
-      <div class="section-head"><h2>${s.icon||''} ${esc(s.name)}</h2></div>
-      <div class="card" style="padding:6px 16px;">
-        ${(s.topics||[]).map(t=>`<div class="topic-row"><div><p class="topic-name">${esc(t.name)}</p></div><span class="chev">${ICONS.chev}</span></div>`).join('') || '<p class="topic-meta" style="padding:14px 0;">No topics added yet.</p>'}
-      </div>
-    `;
-    document.getElementById('backToSubjects').addEventListener('click',()=>{ state.subject=null; renderStudy(); });
+    el.querySelector('#stBack0')?.addEventListener('click', () => { state.studyClass = null; renderStudy(); });
+    el.querySelectorAll('[data-subj]').forEach(c => c.addEventListener('click', () => { state.subject = c.dataset.subj; renderStudy(); }));
+    return;
   }
+
+  // 1) Class picker
+  el.innerHTML = `
+    <div class="section-head"><h2>Study</h2></div>
+    <p class="tile-meta" style="margin:-6px 0 12px;">Apni class chuno</p>
+    <div id="classGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;"></div>`;
+  const tiles = classesPresent.map(c => {
+    const n = subs.filter(x => x.class_level === c).length;
+    return `<div class="card" data-cls="${c}" style="cursor:pointer;text-align:center;padding:16px 8px;"><p class="tile-name" style="font-size:17px;">${esc(studyClassLabel(c))}</p><p class="tile-meta">${n} subject${n > 1 ? 's' : ''}</p></div>`;
+  });
+  if (others.length) tiles.push(`<div class="card" data-cls="__other" style="cursor:pointer;text-align:center;padding:16px 8px;"><p class="tile-name" style="font-size:17px;">Other</p><p class="tile-meta">${others.length} subject${others.length > 1 ? 's' : ''}</p></div>`);
+  el.querySelector('#classGrid').innerHTML = tiles.join('');
+  el.querySelectorAll('[data-cls]').forEach(c => c.addEventListener('click', () => { state.studyClass = c.dataset.cls; renderStudy(); }));
 }
 
-function renderNotes(){
+function renderNotes(){ renderNotesInner(); navPush(); }
+function renderNotesInner(){
   const el = document.getElementById('view-notes');
   if (state.openNote){
     const n = state.notes.find(x=>x.id===state.openNote);
@@ -1316,33 +2092,54 @@ function renderNotes(){
       ${canRead ? `
       <div class="reader-page">
         <h3>${esc(n.title)}</h3>
-        <p>${esc(n.excerpt||'')}</p>
-        <p>${esc(n.content || 'No further content added for this note yet.')}</p>
+        <p><em>${esc(n.excerpt||'')}</em></p>
+        ${n.content ? noteBodyHTML(n.content) : '<p>No further content added for this note yet.</p>'}
+        ${n.diagrams && n.diagrams.length ? `<h4 class="note-h">📊 Diagrams</h4>${diagramsHTML(n.diagrams)}` : ''}
+        ${n.mindmap ? `<h4 class="note-h">🧠 Mind map</h4>${mindmapBlock(n.mindmap)}` : ''}
         ${n.file_url ? `<a href="${esc(n.file_url)}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" style="margin-top:6px;">📎 Open attached file</a>` : ''}
       </div>` : `
       <div class="hidden-panel"><h3>Premium note</h3><p>Upgrade to premium to read this note.</p><button class="btn btn-primary btn-sm" id="unlockBtn" style="margin-top:10px;">Upgrade</button></div>`}
       <div style="display:flex;gap:8px;margin-top:14px;">
         <button class="btn btn-secondary btn-sm" data-bookmark="${n.id}">${state.bookmarkIds.has(n.id)?'Bookmarked':'Bookmark'}</button>
+        ${canRead ? '<button class="btn btn-primary btn-sm" id="noteDlPdf">📄 Download PDF</button>' : ''}
       </div>
     `;
-    document.getElementById('backToNotes').addEventListener('click',()=>{ state.openNote=null; renderNotes(); });
+    bindMindmaps(el);
+    document.getElementById('noteDlPdf')?.addEventListener('click', () => printNotePdf(n));
+    document.getElementById('backToNotes').addEventListener('click',()=>navBack(()=>{ state.openNote=null; renderNotes(); }));
     document.getElementById('unlockBtn')?.addEventListener('click', openUpgradeModal);
     bindNoteCards(el);
     return;
   }
+  const noteClasses = STUDY_CLASSES.filter(c => state.notes.some(n => n.subjects?.class_level === c));
   el.innerHTML = `
     <div class="section-head"><h2>Notes</h2>${state.profile?.role==='admin'?`<a href="#" id="newNoteLink">+ New note</a>`:''}</div>
     <div class="search-bar">${ICONS.search}<input placeholder="Search notes by title, subject or topic" id="noteSearch"></div>
+    ${noteClasses.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;">
+      <select id="noteClassSel"><option value="">All classes</option>${noteClasses.map(c => `<option value="${c}" ${state.noteClass === c ? 'selected' : ''}>${esc(studyClassLabel(c))}</option>`).join('')}</select>
+      <select id="noteSubjSel"></select></div>` : ''}
     <div id="notesList"></div>
   `;
   el.querySelector('#newNoteLink')?.addEventListener('click', openNewNoteModal);
   const listEl = el.querySelector('#notesList');
   function draw(ft){
     ft = (ft||'').toLowerCase();
-    const items = state.notes.filter(n => n.title.toLowerCase().includes(ft) || (n.subjects?.name||'').toLowerCase().includes(ft) || (n.topics?.name||'').toLowerCase().includes(ft));
+    const items = state.notes.filter(n =>
+      (!state.noteClass || n.subjects?.class_level === state.noteClass) &&
+      (!state.noteSubj || n.subjects?.name === state.noteSubj) &&
+      (n.title.toLowerCase().includes(ft) || (n.subjects?.name||'').toLowerCase().includes(ft) || (n.topics?.name||'').toLowerCase().includes(ft)));
     listEl.innerHTML = items.length ? items.map(noteCardHTML).join('') : `<div class="empty"><p>No notes match your search.</p></div>`;
     bindNoteCards(listEl);
   }
+  const fillSubj = () => {
+    const sel = el.querySelector('#noteSubjSel'); if (!sel) return;
+    const names = [...new Set(state.notes.filter(n => !state.noteClass || n.subjects?.class_level === state.noteClass).map(n => n.subjects?.name).filter(Boolean))];
+    if (state.noteSubj && !names.includes(state.noteSubj)) state.noteSubj = '';
+    sel.innerHTML = '<option value="">All subjects</option>' + names.map(nm => `<option value="${esc(nm)}" ${nm === state.noteSubj ? 'selected' : ''}>${esc(nm)}</option>`).join('');
+  };
+  fillSubj();
+  el.querySelector('#noteClassSel')?.addEventListener('change', e => { state.noteClass = e.target.value; state.noteSubj = ''; fillSubj(); draw(el.querySelector('#noteSearch').value); });
+  el.querySelector('#noteSubjSel')?.addEventListener('change', e => { state.noteSubj = e.target.value; draw(el.querySelector('#noteSearch').value); });
   draw('');
   el.querySelector('#noteSearch').addEventListener('input', e=>draw(e.target.value));
 }
@@ -1693,7 +2490,7 @@ async function renderThread(el){
       onSave: async (value)=>{ await saveConversationAppearance(c.id, value); applyChatAppearanceTo(el.querySelector('#threadMessages'), value); }
     });
   });
-  el.querySelector('#backToConvos').addEventListener('click', ()=>{ state.openConvoId=null; renderRoute(); });
+  el.querySelector('#backToConvos').addEventListener('click', ()=>navBack(()=>{ state.openConvoId=null; renderRoute(); }));
   el.querySelectorAll('[data-viewprofile]').forEach(node=>node.addEventListener('click', ()=>openUserProfileModal(c.other.id)));
   el.querySelector('#inviteToRoomBtn')?.addEventListener('click', ()=>{
     openModal(`
@@ -1867,7 +2664,7 @@ async function openUserProfileModal(userId){
       state.openConvoId = convoId;
       await loadThreadMessages(convoId);
       subscribeThread(convoId);
-      go('private');
+      go('private', { keep:true });
     }catch(err){ toast(err.message); }
   });
 }
@@ -2644,6 +3441,9 @@ function subscribeDiscussionChannel(roomId){
       state.discussionMessages.push({ ...payload.new, profiles: prof });
       if (state.view==='discussion' && state.activeDiscussionRoomId===roomId && state.discussionTab==='discussion') drawDiscussionMessages();
     })
+    .on('postgres_changes', { event:'DELETE', schema:'public', table:'discussion_messages' }, payload => {
+      if (payload.old?.id && state.view==='discussion' && state.activeDiscussionRoomId===roomId) removeMessageLive(state.discussionMessages, payload.old.id, 'discussionMessages', drawDiscussionMessages);
+    })
     .on('postgres_changes', { event:'*', schema:'public', table:'discussion_rounds', filter:`room_id=eq.${roomId}` }, async () => {
       state.discussionRounds = await loadDiscussionRounds(roomId);
       if (state.view==='discussion' && state.activeDiscussionRoomId===roomId && state.discussionTab==='rounds') switchDiscussionTab('rounds');
@@ -2996,6 +3796,7 @@ async function renderRoomChat(el){
   room.teacher_type = studyTeacher?.teacher_type || null;
   room.bot_teacher_id = studyTeacher?.bot_teacher_id || null;
   const canControl = canControlBoard(room);
+  state.roomCanDelete = canControl;   // host / teacher / admin message delete kar sakte hain
   const board = await loadRoomBoard(room.id);
   state.roomTab = BOARD_TABS.includes(board?.active_tab) ? board.active_tab : 'whiteboard';
   const controllerName = studyTeacher?.teacher_id ? 'Teacher' : 'Host';
@@ -3047,7 +3848,7 @@ async function renderRoomChat(el){
             <div id="roomMessages" class="rd-messages"></div>
             <div class="rd-composer">
               <button class="rd-file-btn" id="roomFileBtn" title="Attach a file">${ICONS.plus}</button>
-              <input type="file" id="roomFileInput" accept=".pdf,image/*,.doc,.docx,.ppt,.pptx" style="display:none;">
+              <input type="file" id="roomFileInput" accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt" style="display:none;">
               <textarea rows="1" id="roomInput" placeholder="Message the room..."></textarea>
               <button class="rd-send-btn" id="roomSend">${ICONS.send}</button>
             </div>
@@ -3062,8 +3863,9 @@ async function renderRoomChat(el){
 
   const timerEl = document.getElementById('roomTimer');
   const roomEnteredAt = Date.now();
+  if (state.roomTimerInterval) clearInterval(state.roomTimerInterval);
   state.roomTimerInterval = setInterval(()=>{
-    if (!timerEl) return;
+    if (!timerEl || !timerEl.isConnected){ clearInterval(state.roomTimerInterval); state.roomTimerInterval = null; return; }
     const s = Math.floor((Date.now()-roomEnteredAt)/1000);
     const hh = Math.floor(s/3600), mm = Math.floor((s%3600)/60), ss = s%60;
     const pad = n=>String(n).padStart(2,'0');
@@ -3072,7 +3874,7 @@ async function renderRoomChat(el){
 
   el.querySelector('#backToRooms').addEventListener('click', leaveRoomView);
   el.querySelector('#leaveRoomBtn').addEventListener('click', leaveRoomView);
-  function leaveRoomView(){ stopNoise(); if (state.call.active) endCall(); if (state.whiteboardChannel) supabase.removeChannel(state.whiteboardChannel); if (state.notesChannel) supabase.removeChannel(state.notesChannel); if (state.tasksChannel) supabase.removeChannel(state.tasksChannel); if (state.boardChannel){ supabase.removeChannel(state.boardChannel); state.boardChannel = null; } if (state.roomTimerInterval) clearInterval(state.roomTimerInterval); state.activeRoomId = null; renderRoute(); }
+  function leaveRoomView(){ navBack(()=>{ cleanupRoomSession(); state.activeRoomId = null; renderRoute(); }); }
   el.querySelector('#manageRoomBtn')?.addEventListener('click', ()=>openManageRoomModal(room));
 
   // Only controllers can change what the board shows; the change is saved
@@ -3093,8 +3895,8 @@ async function renderRoomChat(el){
     if (!file) return;
     toast('Uploading file...');
     try{
-      const url = await uploadRoomFile(file);
-      await sendRoomMessage(room.id, `📎 ${file.name}\n${url}`);
+      const up = await uploadChatMedia(file);
+      await sendRoomMessage(room.id, `📎 ${up.name}\n${up.url}`);
     }catch(err){ toast(err.message || 'Could not upload file — check the "attachments" storage bucket'); }
     e.target.value = '';
   });
@@ -3149,33 +3951,25 @@ function switchRoomTab(tab, room){
   else if (tab==='teacher') renderRoomTeacherTab(body, room, state.roomMembersFull || [], { canManage: room.created_by === state.session.user.id || state.profile?.role === 'admin' });
 }
 
-// opts.inline: keep the call inside its panel (the study room's class-video
-// column) instead of jumping to full screen; a button still offers full screen.
+// Study room (inline) aur Discussion room (Call tab) dono yahi voice panel dikhate hain.
 function renderCallStrip(body, room, roomType='study', opts={}){
-  const inline = !!opts.inline;
+  voiceInjectStyles();
   body.innerHTML = `
-    <div class="call-panel ${inline ? 'call-panel-inline' : ''}" id="callPanelWrap">
-      <button class="call-fs-close" id="callFsClose" title="Exit full screen">${ICONS.x}</button>
+    <div class="call-panel ${opts.inline ? 'call-panel-inline' : ''}" id="callPanelWrap">
       <div class="call-panel-head">
-        <p class="rd-panel-title">🎥 ${inline ? 'Class video' : 'Study call'}</p>
+        <p class="rd-panel-title">🎙️ Voice room</p>
         <div style="display:flex;gap:6px;">
-          ${inline ? `<button class="rd-btn btn-sm" id="callFsBtn" title="Full screen" style="display:none;">⛶</button>` : ''}
-          <button class="rd-btn rd-btn-primary btn-sm" id="startCallBtn">Start / join</button>
-          <button class="rd-btn rd-btn-danger btn-sm" id="leaveCallBtn" style="display:none;">Leave call</button>
+          <button class="rd-btn rd-btn-primary btn-sm" id="startCallBtn">Join voice</button>
+          <button class="rd-btn rd-btn-danger btn-sm" id="leaveCallBtn" style="display:none;">Leave</button>
         </div>
       </div>
-      <div id="jitsiContainer" class="jitsi-container">${inline && !state.call.active ? `<div class="call-placeholder">📹<span>Class ki video call yahan dikhegi.<br>"Start / join" dabao.</span></div>` : ''}</div>
-      <p class="rotate-hint">Tip: rotate your phone sideways for a full-screen view.</p>
+      <div id="vcBody" class="vc-body"></div>
     </div>
   `;
-  renderCallButtons();
-  body.querySelector('#startCallBtn').addEventListener('click', ()=>{
-    if (!inline) setCallFullscreen(true);
-    startCall(room.id, room, roomType);
-  });
-  body.querySelector('#callFsBtn')?.addEventListener('click', ()=>setCallFullscreen(true));
-  body.querySelector('#leaveCallBtn')?.addEventListener('click', ()=>{ endCall(); setCallFullscreen(false); });
-  body.querySelector('#callFsClose')?.addEventListener('click', ()=>setCallFullscreen(false));
+  voicePanel = { el: body, room, roomType };
+  body.querySelector('#startCallBtn').addEventListener('click', () => startCall(room.id, room, roomType));
+  body.querySelector('#leaveCallBtn').addEventListener('click', () => endCall());
+  voiceRenderBody();
 }
 async function setCallFullscreen(on){
   state.call.fullscreen = on;
@@ -3333,12 +4127,34 @@ async function uploadRoomFile(file){
   const { data } = supabase.storage.from('attachments').getPublicUrl(path);
   return data.publicUrl;
 }
+// ---- Chat media: sawal puchne ke liye image / video / audio / documents (Study + Discussion rooms) ----
+const CHAT_MEDIA_RULES = {
+  image: { ext: ['jpg','jpeg','png','webp','gif'], maxMB: 20 },       // photos upload se pehle chhoti kar di jaati hain
+  video: { ext: ['mp4','webm','mov','m4v'], maxMB: 25 },
+  audio: { ext: ['mp3','m4a','wav','ogg','aac'], maxMB: 10 },
+  doc:   { ext: ['pdf','doc','docx','ppt','pptx','xls','xlsx','txt'], maxMB: 20 }
+};
+async function uploadChatMedia(file){
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const kind = Object.keys(CHAT_MEDIA_RULES).find(k => CHAT_MEDIA_RULES[k].ext.includes(ext));
+  if (!kind) throw new Error('Ye file type allowed nahi hai. Image, video, audio, PDF, Word, PPT, Excel ya TXT bhejo.');
+  const max = CHAT_MEDIA_RULES[kind].maxMB;
+  if (file.size > max * 1024 * 1024) throw new Error('File badi hai — ' + kind + ' ke liye maximum ' + max + ' MB.');
+  let body = file, contentType = file.type || undefined, outExt = ext;
+  if (kind === 'image' && ext !== 'gif'){ body = await resizeImage(file, 1600, 0.82); contentType = 'image/jpeg'; outExt = 'jpg'; }
+  const path = `chat-media/${state.session.user.id.slice(0,8)}-${Date.now()}-${Math.random().toString(36).slice(2,7)}.${outExt}`;
+  const { error } = await supabase.storage.from('attachments').upload(path, body, { upsert:false, cacheControl:'3600', contentType });
+  if (error) throw error;
+  const { data } = supabase.storage.from('attachments').getPublicUrl(path);
+  return { url: data.publicUrl, kind, name: file.name };
+}
 function drawRoomMessages(){
   const wrap = document.getElementById('roomMessages');
   if (!wrap) return;
   const myId = state.session?.user?.id;
-  wrap.innerHTML = state.roomMessages.length ? chatBubblesHTML(state.roomMessages, myId, { idKey:'sender_id' }) : `<div class="empty"><p>No messages yet. Say hello to the room!</p></div>`;
+  wrap.innerHTML = state.roomMessages.length ? chatBubblesHTML(state.roomMessages, myId, { idKey:'sender_id', canDelete: !!state.roomCanDelete }) : `<div class="empty"><p>No messages yet. Say hello to the room!</p></div>`;
   wrap.querySelectorAll('[data-viewprofile]').forEach(node=>node.addEventListener('click',()=>openUserProfileModal(node.dataset.viewprofile)));
+  if (state.roomCanDelete) bindDeleteButtons(wrap, state.roomMessages, 'study_room_messages', drawRoomMessages);
   wrap.scrollTop = wrap.scrollHeight;
 }
 function drawNowPlaying(){
@@ -3397,11 +4213,34 @@ async function appointStudyTeacher(roomId, type, id){
     return;
   }
   await saveRoomTeacher('study_rooms', roomId, { teacher_id:id, teacher_type:'human', bot_teacher_id:null });
-  await supabase.from('study_room_members').upsert({room_id:roomId,user_id:id});
+  // Teacher ko room ka member bhi banao (warna wo room mein aa nahi payega / list mein dikhega nahi)
+  const { error } = await supabase.from('study_room_members').upsert({ room_id:roomId, user_id:id });
+  if (error) throw new Error('Teacher lag gaya, par room mein add nahi ho paya: ' + error.message);
 }
 
 async function removeStudyTeacher(roomId){
   await saveRoomTeacher('study_rooms', roomId, { teacher_id:null, teacher_type:null, bot_teacher_id:null });
+}
+
+function autoBot(subject){
+  const s = (subject || '').toLowerCase(); const id = /math|reason/.test(s) ? 'arya' : /sci|phys|chem|bio/.test(s) ? 'atlas' : /engl|lang|hindi/.test(s) ? 'nova' : 'mentor';
+  return getBotTeacher(id) || BUILTIN_TEACHERS[0];
+}
+async function initBotPicker(body, room){
+  const sSel = body.querySelector('#botSubject'), cSel = body.querySelector('#botChapter'); if (!sSel || !cSel) return;
+  state.roomStudy = state.roomStudy || {}; const saved = state.roomStudy[room.id] || {};
+  const { data:subs } = await supabase.from('subjects').select('id,name').order('name');
+  sSel.innerHTML = '<option value="">Choose a subject</option>' + (subs||[]).map(s=>`<option value="${esc(s.name)}" data-id="${s.id}">${esc(s.name)}</option>`).join('');
+  async function loadChapters(){
+    const opt = sSel.selectedOptions[0]; const id = opt?.dataset.id;
+    let list = []; if (id){ const { data } = await supabase.from('topics').select('name').eq('subject_id', id).order('name'); list = data || []; }
+    cSel.innerHTML = '<option value="">' + (id ? 'Whole subject / choose a chapter' : 'Choose a subject first') + '</option>' + list.map(t=>`<option value="${esc(t.name)}">${esc(t.name)}</option>`).join('');
+    if (saved.chapter) cSel.value = saved.chapter;
+  }
+  if (saved.subject) sSel.value = saved.subject;
+  await loadChapters();
+  sSel.addEventListener('change', async ()=>{ saved.chapter = ''; state.roomStudy[room.id] = Object.assign(saved, { subject:sSel.value }); await loadChapters(); });
+  cSel.addEventListener('change', ()=>{ state.roomStudy[room.id] = Object.assign(saved, { chapter:cSel.value }); });
 }
 
 function teacherDisplay(room){
@@ -3452,10 +4291,12 @@ function renderRoomTeacherTab(body, room, members, perms){
         </button>`).join('')}
       </div>
     </div>` : ''}
-    ${current && !current.human ? `
+    ${!(current && current.human) ? `
     <div class="rd-panel">
-      <p class="rd-panel-title">💬 Ask ${esc(current.name)}</p>
-      <textarea id="botQuestion" rows="3" class="rd-input" style="width:100%;resize:vertical;" placeholder="Apna sawaal likho..."></textarea>
+      <p class="rd-panel-title">💬 Ask ${esc(current ? current.name : 'AI Teacher')}</p>
+      <p style="font-size:12px;color:var(--rd-muted);margin:0 0 6px;">Pick what you are studying, so the teacher can focus on it.</p>
+      <div style="display:grid;gap:8px;margin-bottom:8px;"><select id="botSubject" class="rd-input"></select><select id="botChapter" class="rd-input"></select></div>
+      <textarea id="botQuestion" rows="3" class="rd-input" style="width:100%;resize:vertical;" placeholder="Type your question..."></textarea>
       <button class="rd-btn rd-btn-primary" id="askBotBtn" style="margin-top:8px;">Ask Teacher</button>
       <div id="botAnswer" style="margin-top:12px;white-space:pre-wrap;color:var(--rd-text);font-size:13px;"></div>
     </div>` : ''}
@@ -3495,7 +4336,12 @@ function renderRoomTeacherTab(body, room, members, perms){
         <button class="rd-btn btn-sm" data-human-teacher="${u.id}">Appoint</button></div>`).join('') || '<p style="font-size:12px;color:var(--rd-muted);">No users found.</p>';
       results.querySelectorAll('[data-human-teacher]').forEach(b=>b.addEventListener('click',async()=>{
         try{
-          if(state.activeRoomId===room.id) await appointStudyTeacher(room.id,'human',b.dataset.humanTeacher);
+          if(state.activeRoomId===room.id){
+            await appointStudyTeacher(room.id,'human',b.dataset.humanTeacher);
+            // member list abhi purani hai — teacher ko turant dikhane ke liye usme jod do
+            const u = users.find(x=>x.id===b.dataset.humanTeacher);
+            if (u && !(state.roomMembersFull||[]).some(m=>m.user_id===u.id)) (state.roomMembersFull = state.roomMembersFull || []).push({ room_id:room.id, user_id:u.id, profiles:u });
+          }
           else { const {error}=await supabase.from('discussion_rooms').update({teacher_id:b.dataset.humanTeacher,teacher_type:'human',bot_teacher_id:null}).eq('id',room.id); if(error) throw error; await supabase.from('discussion_room_members').upsert({room_id:room.id,user_id:b.dataset.humanTeacher}); }
           room.teacher_id=b.dataset.humanTeacher; room.teacher_type='human'; room.bot_teacher_id=null;
           renderRoomTeacherTab(body,room,members,perms); toast('Teacher appointed');
@@ -3503,10 +4349,17 @@ function renderRoomTeacherTab(body, room, members, perms){
       }));
     },300);
   });
-  body.querySelector('#askBotBtn')?.addEventListener('click',()=>{
-    const q=body.querySelector('#botQuestion').value;
-    const bot=getBotTeacher(room.bot_teacher_id);
-    body.querySelector('#botAnswer').textContent=bot ? teacherAnswer(bot,q) : 'No AI teacher selected.';
+  initBotPicker(body, room);
+  body.querySelector('#askBotBtn')?.addEventListener('click', async ()=>{
+    const q = body.querySelector('#botQuestion').value.trim(); const outEl = body.querySelector('#botAnswer'); if (!q) return;
+    const subject = body.querySelector('#botSubject')?.value || '', chapter = body.querySelector('#botChapter')?.value || '';
+    const bot = getBotTeacher(room.bot_teacher_id) || autoBot(subject);
+    const calc = tryCalc(q); const hist = (state.botHist = state.botHist || {}); const h = (hist[room.id] = hist[room.id] || []);
+    outEl.textContent = bot.name + ' is writing…'; h.push({ role:'user', content:q });
+    try{
+      const reply = await askAI({ bot:bot.name, subject, chapter, calc, messages:h.slice(-8) });
+      h.push({ role:'assistant', content:reply }); outEl.textContent = (calc ? '🧮 Exact result: ' + calc + '\n\n' : '') + reply;
+    }catch(e){ h.pop(); outEl.textContent = (calc ? '🧮 Exact result: ' + calc + '\n\n' : '') + teacherAnswer(bot, q); toast(e.message); }
   });
 }
 
@@ -3605,6 +4458,7 @@ async function renderDiscussionRoomDetail(el){
   const isAdmin = state.profile?.role === 'admin';
   const canManage = isHost || isAdmin;
   const canModerate = canManage || isTeacher;
+  state.discussionCanDelete = canModerate;   // host / teacher / admin message delete kar sakte hain
   const members = await loadDiscussionRoomMembers(room.id);
   state.discussionActiveTopic = await loadActiveTopic(room.id);
 
@@ -3630,20 +4484,19 @@ async function renderDiscussionRoomDetail(el){
         <button class="rd-tab" data-dtab="leaderboard">🏆 Leaderboard</button>
         <button class="rd-tab" data-dtab="teacher">👨‍🏫 Teacher</button>
         <button class="rd-tab" data-dtab="rules">📜 Rules</button>
-        <button class="rd-tab" data-dtab="call">🎥 Call</button>
+        <button class="rd-tab" data-dtab="board">🖊 Board</button>
+        <button class="rd-tab" data-dtab="call">🎙️ Voice</button>
       </div>
+      <div id="dSpotBanner"></div>
       <div id="dTabBody" class="rd-tab-body"></div>
     </div>
   `;
   loadDiscussionMessages(room.id).then(()=>{ if (state.discussionTab==='discussion') drawDiscussionMessages(); });
   subscribeDiscussionChannel(room.id);
+  dboardEnsure(room);   // board ke strokes tab band hone par bhi aate rahein
+  dSpotRender();
 
-  el.querySelector('#backToDisc').addEventListener('click', ()=>{
-    if (state.discussionChannel){ supabase.removeChannel(state.discussionChannel); state.discussionChannel=null; }
-    if (state.call.active) endCall();
-    state.activeDiscussionRoomId = null;
-    renderRoute();
-  });
+  el.querySelector('#backToDisc').addEventListener('click', ()=>navBack(()=>{ leaveDiscussionLocal(); renderRoute(); }));
   el.querySelector('#leaveDiscBtn').addEventListener('click', ()=>el.querySelector('#backToDisc').click());
   el.querySelector('#raiseHandBtn').addEventListener('click', async e=>{
     const me = members.find(m=>m.user_id===state.session.user.id);
@@ -3685,6 +4538,7 @@ function switchDiscussionTab(tab, room, members, perms){
   else if (tab==='leaderboard') renderLeaderboardTab(body, room);
   else if (tab==='teacher') renderTeacherTab(body, room, members, perms);
   else if (tab==='rules') renderRulesTab(body, room, perms);
+  else if (tab==='board') renderBoardTab(body, room, perms);
   else if (tab==='call') renderCallStrip(body, room, 'discussion');
 }
 
@@ -3692,11 +4546,29 @@ function renderDiscussionChatTab(body, room, perms){
   body.innerHTML = `
     <div id="discussionMessages" class="rd-panel chat-appearance-scope" style="min-height:340px;max-height:440px;overflow-y:auto;"></div>
     <div class="rd-composer" style="margin-top:10px;">
-      <textarea rows="1" id="discInput" placeholder="Share your thoughts..."></textarea>
+      <button class="rd-file-btn" id="discFileBtn" title="Photo, video, audio ya file bhejo">${ICONS.plus}</button>
+      <input type="file" id="discFileInput" accept="image/*,video/*,audio/*,.pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt" style="display:none;">
+      <textarea rows="1" id="discInput" placeholder="Sawal likho ya 📎 se photo/video bhejo..."></textarea>
       <button class="rd-send-btn" id="discSend">${ICONS.send}</button>
     </div>
   `;
   drawDiscussionMessages();
+  const attachAndSend = async file => {
+    if (!file) return;
+    const inp = body.querySelector('#discInput');
+    toast('Upload ho raha hai…');
+    try{
+      const up = await uploadChatMedia(file);
+      const caption = inp.value.trim(); inp.value = '';   // jo likha hai wo sawal/caption ban jaata hai
+      await discSendContent(room, (caption ? caption + '\n' : '') + '📎 ' + up.name + '\n' + up.url);
+    }catch(err){ toast(err.message || 'Upload nahi ho paya — "attachments" storage bucket check karo'); }
+  };
+  body.querySelector('#discFileBtn').addEventListener('click', () => body.querySelector('#discFileInput').click());
+  body.querySelector('#discFileInput').addEventListener('change', async e => { const f = e.target.files[0]; e.target.value = ''; await attachAndSend(f); });
+  body.querySelector('#discInput').addEventListener('paste', e => {      // screenshot paste karke bhi bhej sakte ho
+    const f = [...(e.clipboardData?.files || [])][0];
+    if (f && f.type.startsWith('image/')){ e.preventDefault(); attachAndSend(f); }
+  });
   body.querySelector('#discSend').addEventListener('click', async ()=>{
     const inp = body.querySelector('#discInput');
     const val = inp.value.trim();
@@ -3717,11 +4589,26 @@ function renderDiscussionChatTab(body, room, perms){
     }
   });
 }
+async function discSendContent(room, content){
+  const tempId = 'temp-' + Date.now();
+  state.discussionMessages.push({ id:tempId, room_id:room.id, sender_id:state.session.user.id, content, created_at:new Date().toISOString(), profiles:state.profile, pending:true });
+  drawDiscussionMessages();
+  try{
+    const real = await sendDiscussionMessage(room.id, content);
+    const i = state.discussionMessages.findIndex(m=>m.id===tempId);
+    if (i>-1) state.discussionMessages[i] = real;
+  }catch(err){
+    state.discussionMessages = state.discussionMessages.filter(m=>m.id!==tempId);
+    toast('Message send nahi hua');
+  }
+  drawDiscussionMessages();
+}
 function drawDiscussionMessages(){
   const wrap = document.getElementById('discussionMessages');
   if (!wrap) return;
-  wrap.innerHTML = state.discussionMessages.length ? chatBubblesHTML(state.discussionMessages, state.session.user.id, { idKey:'sender_id' }) : `<div class="empty"><p>No messages yet — start the discussion!</p></div>`;
+  wrap.innerHTML = state.discussionMessages.length ? chatBubblesHTML(state.discussionMessages, state.session.user.id, { idKey:'sender_id', canDelete: !!state.discussionCanDelete }) : `<div class="empty"><p>No messages yet — start the discussion!</p></div>`;
   wrap.querySelectorAll('[data-viewprofile]').forEach(n=>n.addEventListener('click', ()=>openUserProfileModal(n.dataset.viewprofile)));
+  if (state.discussionCanDelete) bindDeleteButtons(wrap, state.discussionMessages, 'discussion_messages', drawDiscussionMessages);
   wrap.scrollTop = wrap.scrollHeight;
 }
 
@@ -4125,15 +5012,35 @@ function requireAuth(){
 }
 
 /* ============ ROUTER ============ */
+/* Study room chhodte waqt sab kuch band karo: call, sound, realtime channels, timer.
+   Pehle ye sirf "Leave" button par hota tha, aur roomChannel/nowPlayingChannel kabhi
+   band hi nahi hote the, isliye connections aur timers jama hote rehte the. */
+function cleanupRoomSession(){
+  try{ stopNoise(); }catch(e){}
+  if (state.call && state.call.active && state.call.roomType === 'study'){ try{ endCall(); }catch(e){} }
+  for (const k of ['whiteboardChannel','notesChannel','tasksChannel','boardChannel','roomChannel','nowPlayingChannel']){
+    if (state[k]){ try{ supabase.removeChannel(state[k]); }catch(e){} state[k] = null; }
+  }
+  if (state.roomTimerInterval){ clearInterval(state.roomTimerInterval); state.roomTimerInterval = null; }
+}
+window.addEventListener('pagehide', ()=>{ try{ endCall(); }catch(e){} });
+
 async function renderRoute(){
+  extraCleanup(state.view);
+  // Discussion room se bahar jaate hi voice (mic) aur board band karo
+  if ((state.view !== 'discussion' || !state.activeDiscussionRoomId)){
+    try{ if (voice && voice.roomType === 'discussion') endCall(); dboardClose(); }catch(e){}
+  }
+  if (state.view !== 'rooms' && (state.activeRoomId || state.roomTimerInterval)){ cleanupRoomSession(); state.activeRoomId = null; }
   document.documentElement.setAttribute('data-theme', state.theme);
-  const inRoomFullscreen = state.view === 'rooms' && !!state.activeRoomId;
+  const inRoomFullscreen = (state.view === 'rooms' && !!state.activeRoomId) || (state.view === 'discussion' && !!state.activeDiscussionRoomId);
   document.documentElement.classList.toggle('room-focus-mode', inRoomFullscreen);
   renderChrome();
-  const views = ['home','study','notes','test','livetest','rooms','discussion','doubts','live','private','dashboard','profile','bookmarks','admin'];
+  const views = ['home','study','notes','test','livetest','rooms','discussion','doubts','live','private','dashboard','profile','bookmarks','admin', ...EXTRA_VIEWS];
   views.forEach(v=>{ const node = document.getElementById('view-'+v); if (node) node.hidden = state.view !== v; });
 
-  if (state.view==='home') await renderHome();
+  if (EXTRA_VIEWS.includes(state.view)) renderExtra(state.view, document.getElementById('view-'+state.view));
+  else if (state.view==='home'){ await renderHome(); decorateHome(document.getElementById('view-home')); }
   else if (state.view==='study') renderStudy();
   else if (state.view==='notes') renderNotes();
   else if (state.view==='test') renderTestList(false);
@@ -4147,9 +5054,12 @@ async function renderRoute(){
   else if (state.view==='profile') await renderProfile();
   else if (state.view==='bookmarks') renderBookmarks();
   else if (state.view==='admin') await renderAdmin();
+  navPush();
 }
 
 /* ============ BOOT ============ */
+initExtras({ supabase, state, go, toast, esc });
+
 async function boot(){
   if (!configured){
     document.getElementById('app-root').innerHTML = `
@@ -4228,6 +5138,7 @@ function attachAuthListener(){
         toast('Signed in, but something failed to load — try refreshing');
       }
     } else if (event === 'SIGNED_OUT'){
+      try{ endCall(); dboardClose(); }catch(e){}
       currentUserId = null;
       state.session = null;
       state.profile = null;

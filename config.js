@@ -37,3 +37,10 @@ export const SUPABASE_ANON_KEY = "sb_publishable_yO1E0ZiQvRw10MYojQIvyA_rLoRLgPU
 // list — check your payment provider's dashboard and flip them to `active`
 // yourself once you see the payment come in.
 export const PAYMENT_LINK = "";
+
+
+// AI Classroom: apne Cloudflare Worker (ai-worker.js) ka URL yahan daalo, jaise "https://ten-ai.tumhara-naam.workers.dev"
+export const AI_ENDPOINT = "https://ten-ai.extremenotebook.workers.dev";
+
+// Support page par dikhne wala email (sab ko dikhta hai, isliye sirf support wala daalo)
+export const SUPPORT_EMAIL = "theextremenotebookofficial@gmail.com";

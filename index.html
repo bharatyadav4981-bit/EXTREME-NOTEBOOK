@@ -3,9 +3,18 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700&family=Nunito:wght@400;600;700;800&family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700&family=Nunito:wght@400;600;700;800&family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=Inter:wght@400;500;600;700&display=swap"></noscript>
+<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm">
+<link rel="modulepreload" href="./config.js">
+<link rel="modulepreload" href="./questions.js">
+<link rel="modulepreload" href="./extras.js">
+<link rel="modulepreload" href="./app.js">
 <title>The Extreme Notebook</title>
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=Inter:wght@400;500;600;700&display=swap');
 :root{
   --paper:#F2F3F8; --paper-raised:#FFFFFF; --ink:#181829; --ink-soft:#5A5A72; --ink-faint:#9393A8;
   --hair:#DFE0EA; --hair-strong:#C7C8D6; --indigo:#332E7C; --indigo-deep:#211D57; --amber:#E8981F;
@@ -295,15 +304,21 @@ html.room-focus-mode .right-rail,
 html.room-focus-mode .bottom-nav,
 html.room-focus-mode .topbar{display:none !important;}
 html.room-focus-mode .content{padding-bottom:0;}
-html.room-focus-mode .view#view-rooms{
+html.room-focus-mode .view#view-rooms,
+html.room-focus-mode .view#view-discussion{
   position:fixed; inset:0; z-index:500; margin:0; max-width:none; padding:0;
   background:#080B14; overflow-y:auto; -webkit-overflow-scrolling:touch;
 }
-html.room-focus-mode .room-dark{border-radius:0; min-height:100vh; margin:0; padding:14px;}
+html.room-focus-mode .room-dark{border-radius:0; min-height:100vh; min-height:100dvh; margin:0; padding:14px; padding-top:calc(14px + env(safe-area-inset-top)); padding-bottom:calc(14px + env(safe-area-inset-bottom));}
 @media(min-width:900px){
-  html.room-focus-mode .view#view-rooms{ padding:0; }
+  html.room-focus-mode .view#view-rooms,
+  html.room-focus-mode .view#view-discussion{ padding:0; }
   html.room-focus-mode .room-dark{ padding:22px 32px; }
 }
+/* Discussion room: tabs chhote aur compact taaki zyada jagah chat/board ko mile */
+html.room-focus-mode #view-discussion .rd-tabs{grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:6px;margin-bottom:10px;}
+html.room-focus-mode #view-discussion .rd-tab{flex-direction:row;justify-content:center;padding:9px 6px;font-size:12px;}
+html.room-focus-mode #view-discussion .rd-tab-body{min-height:60vh;}
 .rd-file-btn{width:34px;height:34px;border-radius:9px;background:rgba(255,255,255,0.06);border:1px solid var(--rd-border);color:var(--rd-text);display:flex;align-items:center;justify-content:center;flex-shrink:0;}
 .rd-file-link{display:inline-flex;align-items:center;gap:5px;margin-top:4px;font-size:12px;text-decoration:underline;}
 .private-toolbar{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;} .private-toolbar .hint{font-size:12px;color:var(--ink-faint);}
@@ -335,6 +350,102 @@ html.room-focus-mode .room-dark{border-radius:0; min-height:100vh; margin:0; pad
 .toast{position:fixed;bottom:96px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--paper);padding:11px 18px;border-radius:12px;font-size:13px;font-weight:500;z-index:200;box-shadow:var(--shadow);opacity:0;pointer-events:none;transition:opacity 0.2s, transform 0.2s;}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(-6px);} @media(min-width:900px){.toast{bottom:24px;}}
 .empty{text-align:center;padding:40px 20px;color:var(--ink-faint);} .empty p{font-size:13.5px;margin:0;}
+
+/* ================= FRIENDLY KIDS THEME (override layer) =================
+   Sirf rang, font, spacing aur roundness badla hai. Class names aur app.js
+   bilkul same hain, isliye kuch bhi toot'ta nahi. */
+:root{
+  --paper:#FFF8EC; --paper-raised:#FFFFFF; --ink:#2B2A4C; --ink-soft:#5E5C80; --ink-faint:#8C8AA8;
+  --hair:#F0E4CC; --hair-strong:#E2D0AB;
+  --indigo:#5B4BDB; --indigo-deep:#4636B8; --amber:#FFB020; --amber-soft:#FFF0C7;
+  --green:#22A06B; --green-soft:#DDF5E8; --red:#E8554A; --red-soft:#FDE6E3;
+  --shadow:0 2px 0 rgba(43,42,76,0.06), 0 10px 26px rgba(91,75,219,0.12);
+  --radius:22px;
+  --font-display:'Baloo 2','Fraunces',Georgia,sans-serif;
+  --font-sans:'Nunito','Inter',-apple-system,BlinkMacSystemFont,sans-serif;
+}
+[data-theme="dark"]{
+  --paper:#17152B; --paper-raised:#232041; --ink:#F6F3FF; --ink-soft:#C3BFE6; --ink-faint:#8D89B8;
+  --hair:#332F5C; --hair-strong:#46417A; --indigo:#A59BFF; --indigo-deep:#6C5CEB;
+  --amber:#FFC247; --amber-soft:#3A2F12;
+}
+body{font-size:16px;line-height:1.55;}
+h1,h2,h3,.section-head h2,.brand-name{letter-spacing:0;}
+
+/* Bade, saaf buttons */
+.btn{border-radius:999px;padding:13px 24px;font-size:15.5px;font-weight:800;box-shadow:0 4px 0 rgba(0,0,0,0.14);transition:transform .15s, box-shadow .15s;}
+.btn:hover{transform:translateY(-2px);} .btn:active{transform:translateY(2px);box-shadow:0 1px 0 rgba(0,0,0,0.14);}
+.btn-sm{padding:8px 16px;font-size:13.5px;}
+.btn-primary{background:var(--amber);color:#3A2600;}
+
+/* Hero: khushnuma gradient, line hata di */
+.hero{border-radius:28px;padding:44px 26px 36px;background:linear-gradient(135deg,#6C5CEB 0%,#4636B8 60%,#7A4FD1 100%);box-shadow:var(--shadow);}
+.hero::before{display:none;}
+.hero::after{content:"✏️ 📚 ⭐";position:absolute;right:18px;top:14px;font-size:26px;letter-spacing:6px;opacity:.9;}
+.hero-inner{padding-left:0;}
+.hero h1{font-size:clamp(30px,6vw,46px);line-height:1.1;}
+.hero p{font-size:17px;}
+
+/* Subject / feature cards: rang-birange icons */
+.tile,.card,.stat-card,.rail-card,.room-card{border-radius:var(--radius);border:2px solid var(--hair);}
+.tile{padding:18px 16px;transition:transform .15s, box-shadow .15s;}
+.tile:hover{transform:translateY(-3px);box-shadow:var(--shadow);border-color:var(--indigo);}
+.tile-name{font-size:16px;font-weight:800;} .tile-meta{font-size:13px;}
+.tile-icon{width:48px!important;height:48px!important;border-radius:16px!important;}
+.grid-4 > .tile:nth-child(4n+1) .tile-icon{background:#E4E0FF!important;color:#4636B8;}
+.grid-4 > .tile:nth-child(4n+2) .tile-icon{background:#FFE9C2!important;color:#B26A00;}
+.grid-4 > .tile:nth-child(4n+3) .tile-icon{background:#D6F4E4!important;color:#16774F;}
+.grid-4 > .tile:nth-child(4n+4) .tile-icon{background:#FFDDE0!important;color:#C13B45;}
+[data-theme="dark"] .grid-4 > .tile .tile-icon{background:rgba(255,255,255,0.1)!important;color:#fff;}
+
+/* Padhne ka page: bada text, aaram se padhne layak */
+.reader-page{border-radius:24px;padding:30px 26px 26px 38px;}
+.reader-page h3{font-size:26px;}
+.reader-page p{font-size:18px;line-height:2;}
+.note-title{font-size:17px;} .note-excerpt{font-size:15px;line-height:1.65;}
+.topic-name{font-size:16px;font-weight:700;} .topic-meta{font-size:13px;}
+.topic-row{padding:16px 6px;}
+.section-head h2{font-size:24px;}
+
+/* Navigation */
+.side-link{font-size:15.5px;font-weight:700;padding:12px 14px;border-radius:16px;}
+.side-link.active{box-shadow:0 4px 0 rgba(0,0,0,0.15);}
+.bn-item{font-size:11.5px;font-weight:700;}
+.bn-item.active{color:var(--indigo);background:var(--amber-soft);}
+.bottom-nav{border-top:2px solid var(--hair);}
+.topbar{border-bottom:2px solid var(--hair);}
+.icon-btn{border-width:2px;}
+
+/* Search, tags, chat, modal: naram aur gol */
+.search-bar,.composer,.chat-tabs{border-radius:999px;border-width:2px;padding-left:18px;}
+.chat-tabs{padding:5px;} .chat-tab{border-radius:999px;font-size:14px;font-weight:700;}
+.tag{font-size:12px;padding:4px 12px;border-radius:999px;}
+.bubble{font-size:15px;border-radius:20px;}
+.modal{border-radius:26px 26px 0 0;} @media(min-width:600px){.modal{border-radius:26px;}}
+.modal input,.modal textarea,.modal select{border-width:2px;border-radius:14px;font-size:16px;padding:12px 14px;}
+.toast{border-radius:999px;font-size:14.5px;font-weight:700;}
+.view{padding-top:26px;}
+@media (min-width:900px){.view{padding:40px 48px;}}
+
+/* Chhote bachon ke liye: animation kam karne ka option */
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;}}
+
+/* Login / signup screen: pehle inputs bina style ke the */
+#authCard{padding:26px 22px;border-radius:28px;box-shadow:var(--shadow);}
+#authCard label,.card label{display:block;font-size:14px;font-weight:700;color:var(--ink-soft);margin:0 0 6px;}
+#authCard input,.card input:not([type=checkbox]):not([type=radio]):not([type=file]),.card textarea,.card select{
+  width:100%;border:2px solid var(--hair-strong);border-radius:14px;padding:13px 15px;font-size:16px;
+  background:var(--paper);color:var(--ink);font-family:inherit;margin-bottom:14px;outline:none;transition:border-color .15s, box-shadow .15s;}
+#authCard input:focus,.card input:focus,.card textarea:focus,.card select:focus,.modal input:focus,.modal textarea:focus,.modal select:focus{
+  border-color:var(--indigo);box-shadow:0 0 0 4px rgba(91,75,219,0.15);}
+#authCard .btn{font-size:16.5px;padding:14px 24px;}
+#authCard a{text-decoration:underline;text-underline-offset:3px;}
+.pin-error{font-size:13.5px;font-weight:700;}
+body{background-image:radial-gradient(circle at 12% 8%,rgba(255,176,32,0.14),transparent 40%),radial-gradient(circle at 92% 90%,rgba(91,75,219,0.12),transparent 42%);}
+:focus-visible{outline:3px solid var(--amber);outline-offset:2px;}
+@media(max-width:600px){.hero::after{display:none;} .hero{padding:32px 20px 28px;border-radius:24px;} .btn{padding:12px 20px;}}
+/* Desktop par neeche ka mobile menu nahi dikhna chahiye (original CSS mein isko baad wala rule dabata tha) */
+@media(min-width:900px){.bottom-nav{display:none!important;}}
 </style>
 </head>
 <body>
@@ -369,6 +480,11 @@ html.room-focus-mode .room-dark{border-radius:0; min-height:100vh; margin:0; pad
         <div class="view" id="view-profile"></div>
         <div class="view" id="view-bookmarks"></div>
         <div class="view" id="view-admin"></div>
+        <div class="view" id="view-planner"></div>
+        <div class="view" id="view-board"></div>
+        <div class="view" id="view-quiz"></div>
+        <div class="view" id="view-support"></div>
+        <div class="view" id="view-classroom"></div>
       </div>
     </div>
     <aside class="right-rail" id="rightRail"></aside>
