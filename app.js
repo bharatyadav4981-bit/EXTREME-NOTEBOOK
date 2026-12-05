@@ -147,7 +147,7 @@ async function deleteChatMessage(table, msg){
     const path = decodeURIComponent(m[1]);
     if (path.startsWith('chat-media/') || path.startsWith('room-files/')) paths.push(path);
   }
-  if (paths.length){ try{ await supabase.storage.from('attachments').remove(paths); }catch(e){} }
+  if (paths.length){ try{ await supabase.storage.from('attachments').remove(paths); }catch(e){ console.error('[deleteChatMessage] storage remove failed:', e); } }
 }
 function bindDeleteButtons(wrap, list, table, redraw){
   wrap.querySelectorAll('[data-delmsg]').forEach(b => b.addEventListener('click', async () => {
@@ -171,10 +171,18 @@ function removeMessageLive(list, id, wrapId, redraw){
 // Sirf apne storage ("attachments" bucket) ki image/video/audio chat mein seedha dikhti hai;
 // kisi aur site ka link sirf link hi rehta hai (taaki koi bahar ka content ya tracking pixel load na ho).
 const MEDIA_EXT = { img: ['jpg','jpeg','png','webp','gif'], vid: ['mp4','webm','mov','m4v'], aud: ['mp3','m4a','wav','ogg','aac'] };
+function isSafeUrl(url){
+  try{
+    const u = new URL(url);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  }catch(e){ return false; }
+}
+
 function linkifyMessage(content){
   const escaped = esc(content);
   const ownPrefix = SUPABASE_URL + '/storage/v1/object/public/attachments/';
   return escaped.replace(/(https?:\/\/[^\s]+)/g, url => {
+    if (!isSafeUrl(url)) return esc(url);
     const ext = url.split('?')[0].split('.').pop().toLowerCase();
     if (url.startsWith(ownPrefix)){
       if (MEDIA_EXT.img.includes(ext)) return `<a href="${url}" target="_blank" rel="noopener noreferrer"><img class="chat-media" src="${url}" loading="lazy" alt="attachment"></a>`;
@@ -532,7 +540,7 @@ function voiceAudioBin(){
 function voiceDbHand(v, raised){
   // Discussion room mein teacher ki purani "hand queue" bhi sync rahe
   if (v.roomType !== 'discussion') return;
-  try{ toggleRaiseHand(v.roomId, raised).catch(()=>{}); }catch(e){}
+  try{ toggleRaiseHand(v.roomId, raised).catch(e=>{ console.error('[voiceDbHand] toggleRaiseHand failed:', e); }); }catch(e){ console.error('[voiceDbHand] toggleRaiseHand failed:', e); }
 }
 
 /* ---------- presence / signaling ---------- */
@@ -554,10 +562,10 @@ function voiceOnSync(v){
   voiceNotify();
 }
 function voiceSend(v, to, kind, data){
-  try{ v.channel.send({ type: 'broadcast', event: 'sig', payload: { from: v.myId, to, kind, data } }); }catch(e){}
+  try{ v.channel.send({ type: 'broadcast', event: 'sig', payload: { from: v.myId, to, kind, data } }); }catch(e){ console.error('[voiceSend] broadcast sig failed:', e); }
 }
 function voiceCtl(v, to, type, extra = {}){
-  try{ v.channel.send({ type: 'broadcast', event: 'ctl', payload: { from: v.myId, to, type, ...extra } }); }catch(e){}
+  try{ v.channel.send({ type: 'broadcast', event: 'ctl', payload: { from: v.myId, to, type, ...extra } }); }catch(e){ console.error('[voiceCtl] broadcast ctl failed:', e); }
 }
 
 /* ---------- peer connections (mesh) ---------- */
@@ -618,7 +626,7 @@ async function voiceFlush(v, uid){
   const e = v.pcs.get(uid); if (!e) return;
   const list = [...e.pending, ...(v.early[uid] || [])];
   e.pending = []; delete v.early[uid];
-  for (const c of list){ try{ await e.pc.addIceCandidate(c); }catch(_){} }
+  for (const c of list){ try{ await e.pc.addIceCandidate(c); }catch(_){ console.warn('[voiceFlush] addIceCandidate failed'); } }
 }
 async function voiceOnSig(v, m){
   if (voice !== v || !m || m.to !== v.myId) return;
@@ -933,7 +941,7 @@ function dboardOnFull(d, m){
 }
 function dboardClose(){
   if (!dboard) return;
-  try{ supabase.removeChannel(dboard.channel); }catch(e){}
+  try{ supabase.removeChannel(dboard.channel); }catch(e){ console.error('[dboardClose] removeChannel failed:', e); }
   dboard = null;
 }
 function dboardEnsure(room){
@@ -1666,7 +1674,7 @@ function navPush(){
 }
 function navBack(fallback){ if (navDepth > 0) history.back(); else fallback(); }
 function leaveDiscussionLocal(){
-  if (state.discussionChannel){ try{ supabase.removeChannel(state.discussionChannel); }catch(e){} state.discussionChannel = null; }
+  if (state.discussionChannel){ try{ supabase.removeChannel(state.discussionChannel); }catch(e){ console.error('[leaveDiscussionLocal] removeChannel failed:', e); } state.discussionChannel = null; }
   if (state.call.active) endCall();
   dboardClose();
   state.activeDiscussionRoomId = null;
@@ -5029,7 +5037,7 @@ async function renderRoute(){
   extraCleanup(state.view);
   // Discussion room se bahar jaate hi voice (mic) aur board band karo
   if ((state.view !== 'discussion' || !state.activeDiscussionRoomId)){
-    try{ if (voice && voice.roomType === 'discussion') endCall(); dboardClose(); }catch(e){}
+    try{ if (voice && voice.roomType === 'discussion') endCall(); dboardClose(); }catch(e){ console.error('[view cleanup] endCall/dboardClose failed:', e); }
   }
   if (state.view !== 'rooms' && (state.activeRoomId || state.roomTimerInterval)){ cleanupRoomSession(); state.activeRoomId = null; }
   document.documentElement.setAttribute('data-theme', state.theme);
