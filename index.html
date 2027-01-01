@@ -12,6 +12,7 @@
 <link rel="modulepreload" href="./config.js">
 <link rel="modulepreload" href="./questions.js">
 <link rel="modulepreload" href="./extras.js">
+<link rel="modulepreload" href="./study.js">
 <link rel="modulepreload" href="./app.js">
 <title>The Extreme Notebook</title>
 <style>
@@ -32,7 +33,8 @@
 body{background:var(--paper);color:var(--ink);font-family:var(--font-sans);-webkit-font-smoothing:antialiased;min-height:100vh;}
 a{color:inherit;text-decoration:none;} button{font-family:inherit;cursor:pointer;} ::selection{background:var(--amber-soft);}
 .app{display:flex;min-height:100vh;}
-.sidebar{width:248px;flex-shrink:0;border-right:1px solid var(--hair);padding:24px 16px;display:none;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh;}
+.sidebar{width:248px;flex-shrink:0;border-right:1px solid var(--hair);padding:24px 16px;display:none;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh;height:100dvh;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;}
+.sidebar>*{flex-shrink:0;}
 .brand{display:flex;align-items:center;gap:10px;padding:4px 10px 22px;}
 .brand-name{font-family:var(--font-display);font-weight:600;font-size:17px;line-height:1.15;}
 .brand-name small{display:block;font-family:var(--font-sans);font-weight:500;font-size:10.5px;letter-spacing:0.04em;color:var(--ink-faint);margin-top:1px;}
@@ -50,7 +52,7 @@ a{color:inherit;text-decoration:none;} button{font-family:inherit;cursor:pointer
 .rail-title{font-size:12px;font-weight:600;color:var(--ink-faint);letter-spacing:0.02em;margin:0 0 12px;}
 .rail-card{background:var(--paper-raised);border:1px solid var(--hair);border-radius:12px;padding:12px 14px;margin-bottom:10px;}
 .rail-topic{font-size:13.5px;font-weight:500;margin:0 0 3px;} .rail-meta{font-size:12px;color:var(--ink-faint);margin:0;}
-@media (min-width:900px){.sidebar{display:flex;} .right-rail{display:block;} .topbar{display:none;} .bottom-nav{display:none;} .content{padding-bottom:24px;} .view{padding:32px 40px;}}
+@media (min-width:900px){.sidebar{display:flex;} .topbar{display:none;} .bottom-nav{display:none;} .content{padding-bottom:24px;} .view{padding:32px 40px;}}
 @media (max-width:600px){
   /* iOS Safari zooms the whole page in when a focused input's font-size is
      under 16px — bump these up just on small screens so typing a message,
@@ -446,7 +448,64 @@ body{background-image:radial-gradient(circle at 12% 8%,rgba(255,176,32,0.14),tra
 @media(max-width:600px){.hero::after{display:none;} .hero{padding:32px 20px 28px;border-radius:24px;} .btn{padding:12px 20px;}}
 /* Desktop par neeche ka mobile menu nahi dikhna chahiye (original CSS mein isko baad wala rule dabata tha) */
 @media(min-width:900px){.bottom-nav{display:none!important;}}
+
+/* ===== Study room: compact layout, chat ko zyada jagah ===== */
+.room-dark{color-scheme:dark;}
+.rd-pin-chip{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#F0C978;border:1px solid rgba(240,172,62,.3);background:rgba(240,172,62,.1);border-radius:999px;padding:5px 10px;}
+.rd-class-video .vc-body{max-height:200px;}
+.rd-class-video .call-panel:not(.vc-open) :is(.vc-stats,.vc-spot-form,.vc-body > div:not(.vc-controls):not(.vc-hands):not(.vc-empty)){display:none;}
+.rd-class-video .vc-empty{display:none;}
+@media(min-width:900px){
+  html.room-focus-mode .room-dark{padding:10px 12px;}
+  html.room-focus-mode .rd-header{margin-bottom:8px;}
+  html.room-focus-mode .rd-body{gap:10px;}
+  html.room-focus-mode .rd-side{flex:0 0 clamp(380px,34vw,520px);height:calc(100vh - 80px);height:calc(100dvh - 80px);}
+  html.room-focus-mode .rd-board{height:calc(100vh - 80px);height:calc(100dvh - 80px);border-width:4px;}
+  html.room-focus-mode .rd-board-screen{padding:6px;min-height:0;}
+  html.room-focus-mode .rd-board-screen .rd-panel{padding:8px;}
+  html.room-focus-mode .rd-board-screen .rd-whiteboard{max-width:calc((100vh - 215px) * 1.876);}
+  html.room-focus-mode .rd-messages{min-height:0;}
+}
+
+/* Notes: chapters left, reading right */
+#view-notes{max-width:1200px;}
+.nb-split{display:flex;flex-direction:column;gap:14px;}
+.nb-ch{background:var(--paper-raised);border:2px solid var(--hair);border-radius:14px;padding:10px 12px;margin-bottom:8px;}
+.nb-ch.on{border-color:var(--indigo);} .nb-ch p{margin:0 0 6px;}
+.nb-opt{border:1px solid var(--hair-strong);background:transparent;color:var(--ink);border-radius:999px;padding:5px 10px;font-size:12px;font-weight:700;margin:0 4px 4px 0;}
+.nb-opt.on{background:var(--indigo);border-color:var(--indigo);color:#fff;}
+@media(min-width:900px){
+  .nb-split{flex-direction:row;align-items:flex-start;}
+  .nb-list{flex:0 0 290px;max-height:calc(100vh - 190px);overflow-y:auto;}
+  .nb-read{flex:1;min-width:0;max-height:calc(100vh - 190px);overflow-y:auto;}
+  html.room-focus-mode #view-discussion #discussionMessages{height:calc(100vh - 290px);min-height:220px!important;max-height:none!important;}
+}
+
+/* Colourful notebook-style icons */
+[data-nav] > svg, [data-nav] .tile-icon svg{box-sizing:content-box;width:17px;height:17px;padding:5px 5px 5px 8px;border-radius:7px;color:#fff;background:var(--ic,#7B5CD6);box-shadow:inset 4px 0 0 rgba(0,0,0,.22);flex-shrink:0;}
+[data-nav] .tile-icon{background:transparent!important;}
+[data-nav="home"]{--ic:#FF8A3D;}[data-nav="study"]{--ic:#2FA9C9;}[data-nav="notes"]{--ic:#7B5CD6;}[data-nav="test"]{--ic:#E5537A;}[data-nav="livetest"]{--ic:#E5533D;}[data-nav="rooms"]{--ic:#2E9E6B;}[data-nav="discussion"]{--ic:#3D7BE0;}[data-nav="quiz"]{--ic:#D9962B;}[data-nav="board"]{--ic:#1C9A9A;}[data-nav="planner"]{--ic:#C5569E;}[data-nav="support"]{--ic:#5C6BC0;}[data-nav="doubts"]{--ic:#3D9BE0;}[data-nav="live"]{--ic:#E0574F;}[data-nav="chat"]{--ic:#3D9BE0;}[data-nav="private"]{--ic:#4C8F3A;}[data-nav="bookmarks"]{--ic:#C98A12;}[data-nav="dashboard"]{--ic:#6A6FD0;}[data-nav="profile"]{--ic:#B0683C;}[data-nav="admin"]{--ic:#5A6478;}
+
+/* Lively icons */
+.ic{stroke-width:2.2;transition:transform .15s;}
+.ic:not(.ic-back,.ic-chev,.ic-x,.ic-plus,.ic-send,.ic-reply,.ic-search,.ic-logo){fill:color-mix(in srgb,currentColor 22%,transparent);}
+button:hover .ic,a:hover .ic{transform:scale(1.15) rotate(-6deg);}
+@media(prefers-reduced-motion:reduce){.ic{transition:none;}button:hover .ic,a:hover .ic{transform:none;}}
+:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-bookmark{color:#E8A317;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-heart{color:#E5537A;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-star{color:#F2B01E;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-starBig{color:#F2B01E;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-bell{color:#F08A24;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-crown{color:#E8A317;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-medal{color:#E8A317;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-flag{color:#E5533D;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-lock{color:#8C6CF0;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-search{color:#3D9BE0;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-music{color:#C5569E;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-palette{color:#E5537A;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-teacher{color:#2E9E6B;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-hand{color:#F08A24;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-poll{color:#3D7BE0;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-timer{color:#E5533D;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-clipboard{color:#2E9E6B;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-sun{color:#F2B01E;}:not([data-nav],.tile-icon,.btn-primary,.btn-danger,.active) > .ic-moon{color:#8C6CF0;}
+
+/* Asli diary jaisa look */
+.diary{position:relative;max-width:640px;margin:0 0 12px;padding:14px 16px 16px 34px;border-radius:8px 18px 18px 8px;background:#7a3e22;box-shadow:inset 12px 0 0 #5c2c16,inset 0 0 0 3px #8d4c2c,0 14px 24px rgba(0,0,0,.3),0 3px 0 #4a2210;}
+.diary::before{content:"";position:absolute;left:18px;top:14px;bottom:14px;width:8px;background:repeating-linear-gradient(#e8d9a8 0 6px,transparent 6px 22px);}
+.diary::after{content:"";position:absolute;right:46px;top:0;width:20px;height:62px;background:#d33a3a;clip-path:polygon(0 0,100% 0,100% 100%,50% 78%,0 100%);}
+.diary-page{background:#fdf6e3;color:#2b2a4a;border-radius:3px 12px 12px 3px;padding:14px 14px 14px 0;box-shadow:3px 3px 0 #eadfbe,6px 6px 0 #d9cca6;}
+.diary-page h3{margin:0 0 8px 46px;font-family:var(--font-display);font-size:18px;color:#7a3e22;}
+.diary-page > :not(h3):not(textarea){margin-left:46px;}
+.diary-page textarea{width:100%;box-sizing:border-box;border:0!important;outline:0;resize:vertical;margin:0;padding:0 8px 0 46px!important;border-radius:0!important;min-height:280px;color:#2b2a4a;font:17px/28px "Segoe Print","Comic Sans MS",cursive;background:linear-gradient(90deg,transparent 36px,#e58b8b 36px 38px,transparent 38px),repeating-linear-gradient(transparent 0 27px,#b9cbe8 27px 28px)!important;background-attachment:local!important;}
+.diary-page input[type=password]{display:block;width:min(260px,80%);margin-bottom:8px;padding:8px 10px;border:1px solid #c9b98a;border-radius:8px;background:#fffdf5;color:#2b2a4a;}
+.diary-page .x-sub{color:#6b5b4a;}
 </style>
+<link rel="stylesheet" href="./icons3d.css">
+<link rel="stylesheet" href="./emoji3d.css">
 </head>
 <body>
 
@@ -493,5 +552,6 @@ body{background-image:radial-gradient(circle at 12% 8%,rgba(255,176,32,0.14),tra
 </template>
 
 <script type="module" src="./app.js"></script>
+<script type="module" src="./emoji3d.js"></script>
 </body>
 </html>

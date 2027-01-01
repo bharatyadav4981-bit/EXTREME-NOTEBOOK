@@ -1,6 +1,7 @@
 // extras.js — Planner, Solve Board, Brain Battle, AI Classroom
 import * as cfg from './config.js';
 import { QBANK } from './questions.js';
+import { addCard } from './study.js';
 let C, mounted = null, cleanups = [];
 export const EXTRA_VIEWS = ['planner','board','quiz','support'];
 const E = s => C.esc(s ?? '');
@@ -71,7 +72,26 @@ const ld = () => { try{ return JSON.parse(localStorage.getItem(PK)) || {}; }catc
 const sv = d => { try{ localStorage.setItem(PK, JSON.stringify(d)); }catch(e){ C.toast('Could not save: browser storage is turned off.'); } };
 function renderPlanner(el){
   const db = ld(); let date = isoLocal();
-  const blank = () => ({ todo:[], pri:['','',''], imp:['','',''], note:'', meals:['','',''] });
+  const dk = 'ten_diary_' + (C.state.session?.user?.id || 'guest');
+  let diary = {}; try{ diary = JSON.parse(localStorage.getItem(dk)) || {}; }catch(e){}
+  let key = null, salt = null, saving = Promise.resolve();
+  const b64 = u => { let t = ''; new Uint8Array(u).forEach(c => t += String.fromCharCode(c)); return btoa(t); };
+  const un = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+  const makeKey = async (pw, sl) => crypto.subtle.deriveKey({ name:'PBKDF2', salt:sl, iterations:200000, hash:'SHA-256' },
+    await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']), { name:'AES-GCM', length:256 }, false, ['encrypt','decrypt']);
+  const locked = () => !!diary.enc && !key;
+  const saveDiary = () => {
+    const snap = JSON.stringify(diary), k = key, sl = salt;
+    saving = saving.then(async () => {
+      let out = snap;
+      if (k){ const iv = crypto.getRandomValues(new Uint8Array(12)); out = JSON.stringify({ salt:b64(sl), iv:b64(iv), enc:b64(await crypto.subtle.encrypt({ name:'AES-GCM', iv }, k, new TextEncoder().encode(snap))) }); }
+      localStorage.setItem(dk, out);
+    }).catch(() => C.toast('Could not save the diary.'));
+    return saving;
+  };
+  // purane "8:00" / "1:00" jaise time ko time picker ke format mein
+  const hm = t => { const m = /^(\d{1,2}):(\d{2})$/.exec(t || ''); if (!m) return ''; const h = +m[1] < 6 ? +m[1] + 12 : +m[1]; return String(h).padStart(2, '0') + ':' + m[2]; };
+  const blank = () => ({ slots:[], todo:[], pri:['','',''], imp:['','',''], note:'', meals:['','',''] });
   const day = () => Object.assign(blank(), db.days?.[date] || {});
   const put = f => { db.days = db.days || {}; const d = day(); f(d); db.days[date] = d; sv(db); };
   db.tt = db.tt || { rows: ['8:00','9:00','10:00','11:00','12:00','1:00'].map(t => ({ t, c: Array(7).fill('') })) };
@@ -86,9 +106,20 @@ function renderPlanner(el){
     <div style="display:grid;gap:14px"><div class="x-box pl-pri"><h3>PRIORITY</h3>${lines('pri', d.pri, '')}</div><div class="x-box pl-imp"><h3>IMPORTANT</h3>${lines('imp', d.imp, '')}</div>
       <div class="x-box pl-note"><h3>Note</h3><textarea id="plNote">${E(d.note)}</textarea></div>
       <div class="x-box pl-meal"><h3>Mindful meals</h3>${['Breakfast','Lunch','Dinner'].map((m, i) => `<input type="text" data-k="meals" data-i="${i}" value="${E(d.meals[i])}" placeholder="${m}">`).join('')}</div></div></div>
-    <h2 class="x-h" style="margin-top:28px;font-size:22px">🗓️ Weekly Timetable</h2><div class="tt-scroll"><table class="tt"><tr><th>Time</th>${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x => `<th>${x}</th>`).join('')}</tr>
-      ${db.tt.rows.map((r, ri) => `<tr><td><input data-tt="${ri}" data-c="t" value="${E(r.t)}"></td>${r.c.map((c, ci) => `<td><input data-tt="${ri}" data-c="${ci}" value="${E(c)}"></td>`).join('')}</tr>`).join('')}</table></div>
-    <div class="x-btns"><button class="btn btn-secondary btn-sm" id="ttAdd">+ Row</button><button class="btn btn-secondary btn-sm" id="ttDel">− Row</button></div></div>`;
+    <h2 class="x-h" style="margin-top:28px;font-size:22px">⏰ Today’s Timetable</h2>
+     ${d.slots.map((r, i) => `<div style="display:flex;gap:8px;align-items:flex-start;margin-bottom:8px;"><input type="time" data-st="${i}" value="${E(r.t)}" style="width:125px;flex:none;"><textarea data-sp="${i}" rows="2" placeholder="• What to do" style="flex:1;min-width:0;">${E(r.p)}</textarea><button class="pl-x" data-sd="${i}">✕</button></div>`).join('')}
+     <div class="x-btns"><button class="btn btn-secondary btn-sm" id="slAdd">+ Add time</button></div>
+     <h2 class="x-h" style="margin-top:28px;font-size:22px"><svg width="30" height="36" viewBox="18 0 100 126" style="vertical-align:-7px;margin-right:8px" aria-hidden="true"><rect x="18" width="100" height="126" rx="14" fill="#FFB020"/><rect x="18" width="18" height="126" rx="7" fill="#E08A00"/><circle cx="62" cy="52" r="8" fill="#2B2250"/><circle cx="96" cy="52" r="8" fill="#2B2250"/><path d="M60 76Q79 98 98 76" fill="none" stroke="#2B2250" stroke-width="7" stroke-linecap="round"/></svg>My Diary</h2>
+     <div class="diary"><div class="diary-page"><h3>Dear Diary · ${E(date)}</h3>
+     ${locked() ? `<input type="password" id="dPw" placeholder="Diary password" autocomplete="off"><div class="x-btns"><button class="btn btn-primary btn-sm" id="dOpen">🔓 Open</button></div>` : `
+     <textarea id="diaryText" rows="8" placeholder="How was your day?" style="width:100%;">${E(diary[date] || '')}</textarea>
+     <div class="x-btns">${Object.keys(diary).filter(k => diary[k].trim()).sort().reverse().slice(0, 10).map(k => `<button class="btn btn-secondary btn-sm" data-dd="${E(k)}">${E(k)}</button>`).join('')}</div>
+     ${key ? '<div class="x-btns"><button class="btn btn-secondary btn-sm" id="dLock">🔒 Lock</button></div>' : `<input type="password" id="dNew" placeholder="New password (at least 4 characters)" autocomplete="new-password"><input type="password" id="dNew2" placeholder="Repeat password" autocomplete="new-password"><p class="x-sub">If you forget the password, the diary cannot be recovered.</p><div class="x-btns"><button class="btn btn-secondary btn-sm" id="dSet">🔒 Set password</button></div>`}`}</div></div>
+     <h2 class="x-h" style="margin-top:28px;font-size:22px">🗓️ Weekly Timetable</h2><div class="tt-scroll"><table class="tt"><tr><th>Time</th>${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x => `<th>${x}</th>`).join('')}</tr>
+      ${db.tt.rows.map((r, ri) => `<tr><td><input type="time" data-tt="${ri}" data-c="t" value="${E(hm(r.t))}"></td>${r.c.map((c, ci) => `<td><textarea data-tt="${ri}" data-c="${ci}" rows="2" style="min-width:90px;">${E(c)}</textarea></td>`).join('')}</tr>`).join('')}</table></div>
+    <div class="x-btns"><button class="btn btn-secondary btn-sm" id="ttAdd">+ Row</button><button class="btn btn-secondary btn-sm" id="ttDel">− Row</button></div>
+     <h2 class="x-h" style="margin-top:28px;font-size:22px">💾 Backup</h2><p class="x-sub">Keep a copy of your diary and planner in a file.</p>
+     <div class="x-btns"><button class="btn btn-secondary btn-sm" id="bkDown">⬇️ Backup download</button><label class="btn btn-secondary btn-sm">⬆️ Restore backup<input type="file" id="bkUp" accept=".json" hidden></label></div></div>`;
     $('#plDate', el).onchange = e => { if (e.target.value){ date = e.target.value; draw(); } };
     el.querySelectorAll('[data-k]').forEach(i => i.oninput = () => put(d => d[i.dataset.k][+i.dataset.i] = i.value));
     $('#plNote', el).oninput = e => put(d => d.note = e.target.value);
@@ -97,6 +128,50 @@ function renderPlanner(el){
     el.querySelectorAll('[data-del]').forEach(i => i.onclick = () => { put(d => d.todo.splice(+i.dataset.del, 1)); draw(); });
     $('#plNew', el).onkeydown = e => { if (e.key === 'Enter' && e.target.value.trim()){ const v = e.target.value.trim(); put(d => d.todo.push({ t:v, d:false })); draw(); $('#plNew', el).focus(); } };
     el.querySelectorAll('[data-tt]').forEach(i => i.oninput = () => { const r = db.tt.rows[+i.dataset.tt]; if (i.dataset.c === 't') r.t = i.value; else r.c[+i.dataset.c] = i.value; sv(db); });
+    el.querySelectorAll('[data-st]').forEach(i => i.onchange = () => put(d => d.slots[+i.dataset.st].t = i.value));
+    el.querySelectorAll('[data-sp]').forEach(i => {
+      i.onfocus = () => { if (!i.value) i.value = '• '; };
+      i.onkeydown = e => { if (e.key === 'Enter'){ e.preventDefault(); i.setRangeText('\n• ', i.selectionStart, i.selectionEnd, 'end'); i.oninput(); } };
+      i.oninput = () => put(d => d.slots[+i.dataset.sp].p = i.value);
+    });
+    el.querySelectorAll('[data-sd]').forEach(b => b.onclick = () => { put(d => d.slots.splice(+b.dataset.sd, 1)); draw(); });
+    $('#slAdd', el).onclick = () => { put(d => d.slots.push({ t:'', p:'' })); draw(); };
+    const dt = $('#diaryText', el); if (dt) dt.oninput = () => { diary[date] = dt.value; saveDiary(); };
+    const open = $('#dOpen', el); if (open) open.onclick = async () => {
+      try{
+        const sl = un(diary.salt), k = await makeKey($('#dPw', el).value, sl);
+        const plain = await crypto.subtle.decrypt({ name:'AES-GCM', iv:un(diary.iv) }, k, un(diary.enc));
+        diary = JSON.parse(new TextDecoder().decode(plain)); key = k; salt = sl; draw();
+      }catch(e){ C.toast('Wrong password.'); }
+    };
+    const set = $('#dSet', el); if (set) set.onclick = async () => {
+      const p = $('#dNew', el).value;
+      if (p.length < 4 || p !== $('#dNew2', el).value) return C.toast('Both passwords must match and have at least 4 characters.');
+      salt = crypto.getRandomValues(new Uint8Array(16)); key = await makeKey(p, salt); await saveDiary(); draw();
+    };
+    const lock = $('#dLock', el); if (lock) lock.onclick = async () => {
+      await saving; try{ diary = JSON.parse(localStorage.getItem(dk)) || {}; }catch(e){} key = null; draw();
+    };
+    el.querySelectorAll('[data-dd]').forEach(b => b.onclick = () => { date = b.dataset.dd; draw(); });
+    $('#bkDown', el).onclick = async () => {
+      await saving;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify({ app:'ten-backup', planner:localStorage.getItem(PK), diary:localStorage.getItem(dk) })], { type:'application/json' }));
+      a.download = 'meri-diary-' + isoLocal() + '.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+    $('#bkUp', el).onchange = async e => {
+      const f = e.target.files[0]; if (!f) return;
+      try{
+        const b = JSON.parse(await f.text());
+        if (b.app !== 'ten-backup') throw new Error();
+        [b.planner, b.diary].forEach(x => x && JSON.parse(x));
+        if (!confirm('Your current diary and planner will be replaced by the backup. Continue?')) return;
+        await saving;
+        if (b.planner) localStorage.setItem(PK, b.planner);
+        if (b.diary) localStorage.setItem(dk, b.diary);
+        renderPlanner(el); C.toast('Backup restored.');
+      }catch(err){ C.toast('This is not a valid backup file.'); }
+    };
     $('#ttAdd', el).onclick = () => { db.tt.rows.push({ t:'', c:Array(7).fill('') }); sv(db); draw(); };
     $('#ttDel', el).onclick = () => { if (db.tt.rows.length > 1){ db.tt.rows.pop(); sv(db); draw(); } };
   };
@@ -187,7 +262,8 @@ function renderQuiz(el){
     if (!alive) return;
     if (m.t === 'q'){ cur = m; phase = 'q'; myChoice = null; reveal = null; answers[m.i] = answers[m.i] || {}; t0 = Date.now(); clearInterval(tmr); tmr = setInterval(tick, 200); draw(); }
     else if (m.t === 'ans'){ answers[m.i] = answers[m.i] || {}; names[m.u] = m.n; if (!answers[m.i][m.u]){ answers[m.i][m.u] = { c:m.c, ms:m.ms }; } if (host && cur && cur.i === m.i && Object.keys(answers[m.i]).length >= Math.max(1, Object.keys(players).length) && skip) skip(); if (phase === 'q') draw(); }
-    else if (m.t === 'reveal'){ clearInterval(tmr); phase = 'r'; reveal = m; const ids = new Set([...Object.keys(players), ...Object.keys(answers[m.i] || {})]);
+    else if (m.t === 'reveal'){ clearInterval(tmr); phase = 'r'; reveal = m;
+      if (cur && cur.i === m.i && myChoice !== m.a) addCard(cur.q, cur.o[m.a]); const ids = new Set([...Object.keys(players), ...Object.keys(answers[m.i] || {})]);
       ids.forEach(u => { const a = answers[m.i]?.[u]; marks[u] = marks[u] || []; score[u] = score[u] || 0; const ok = !!a && a.c === m.a; marks[u][m.i] = a ? ok : null; if (ok) score[u] += 100 + Math.max(0, 50 - Math.floor(a.ms / (SECS * 1000) * 50)); }); draw(); }
     else if (m.t === 'end'){ phase = 'end'; draw(); }
   }
@@ -265,9 +341,18 @@ export function tryCalc(q){
   return `${t.replace(/\*/g, ' × ').replace(/\//g, ' ÷ ')} = ${+v.toFixed(8)}`;
 }
 
-export async function askAI({ bot, subject, chapter, calc, messages }){
+async function aiHeaders(){
+  const { data } = await C.supabase.auth.getSession();
+  if (!data.session) throw new Error('Log in to use the AI teacher.');
+  return { 'Content-Type':'application/json', Authorization:'Bearer ' + data.session.access_token };
+}
+export async function askAI({ bot, subject, chapter, calc, messages, said }){
+  // Hindi (Devanagari) mein likha to Hindi jawab, English ya Hinglish mein to English
+  const last = messages[messages.length - 1];
+  const lang = /[\u0900-\u097F]/.test(said || last.content) ? 'Reply only in Hindi, in Devanagari script.' : 'Reply only in English, even if the message is in Hinglish.';
+  messages = [...messages.slice(0, -1), { ...last, content: `(${lang})\n${last.content}` }];
   const endpoint = cfg.AI_ENDPOINT; if (!endpoint) throw new Error('The AI teacher is not set up yet (AI_ENDPOINT in config.js).');
-  const r = await fetch(endpoint, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ bot, subject, chapter, calc, messages }) });
+  const r = await fetch(endpoint, { method:'POST', headers:await aiHeaders(), body:JSON.stringify({ bot, subject, chapter, calc, messages }) }).catch(() => { throw new Error('Could not reach the AI server. Please try again later.'); });
   const d = await r.json().catch(() => ({})); if (!r.ok || !d.reply) throw new Error(d.error || 'The teacher could not answer right now.');
   return d.reply;
 }
@@ -326,7 +411,7 @@ function renderClassroom(el){
   const draw = () => {
     const T = TEACHERS.find(t => t.id === tid), h = hist[tid] = hist[tid] || [], last = [...h].reverse().find(m => m.role === 'assistant');
     el.innerHTML = `<div class="x-wrap"><h1 class="x-h">🤖 AI Classroom</h1><p class="x-sub">An AI teacher for every subject. Ask a question and they will explain it on the board.</p>
-    <div class="cl-chips">${TEACHERS.map(t => `<button class="cl-chip ${t.id === tid ? 'on' : ''}" data-t="${t.id}">${t.e} ${E(t.n)} · ${E(t.s)}</button>`).join('')}</div>
+    <div class="cl-chips">${TEACHERS.map(t => `<button class="cl-chip ${t.id === tid ? 'on' : ''}" data-t="${t.id}">${t.e} ${E(t.n)} (${E(t.s)})</button>`).join('')}</div>
     <div class="cl-chips">${LEVELS.map(l => `<button class="cl-chip ${l[0] === lvl ? 'on' : ''}" data-l="${l[0]}">${l[1]}</button>`).join('')}</div>
     <div class="cl-board" id="clB">${busy ? `${E(T.n)} is writing…` : last ? fmt(last.content) : `${T.e} Hello! I am ${E(T.n)}, your ${E(T.s)} teacher.<br>Type your question below.`}</div>
     <div class="cl-chat"><textarea id="clIn" rows="2" placeholder="Ask a ${E(T.s)} question…"></textarea><button class="btn btn-primary" id="clGo" ${busy ? 'disabled' : ''}>Ask</button></div>
@@ -345,7 +430,7 @@ function renderClassroom(el){
     if (!endpoint){ C.toast('The AI teacher is not set up yet. Add AI_ENDPOINT in config.js.'); return; }
     h.push({ role:'user', content:q }); busy = true; draw();
     try{
-      const r = await fetch(endpoint, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ teacher:mine, level:lvl, calc, messages:h.slice(-10) }) });
+      const r = await fetch(endpoint, { method:'POST', headers:await aiHeaders(), body:JSON.stringify({ teacher:mine, level:lvl, calc, messages:h.slice(-10) }) });
       const d = await r.json(); if (!r.ok || !d.reply) throw new Error(d.error || 'The teacher could not answer right now.');
       hist[mine].push({ role:'assistant', content:(calc ? '🧮 Exact result: ' + calc + '\n\n' : '') + d.reply });
     }catch(e){ h.pop(); C.toast(e.message || 'Something went wrong. Please try again.'); }
